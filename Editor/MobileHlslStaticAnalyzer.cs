@@ -92,7 +92,7 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
             @"^\s*#pragma\s+shader_feature(?:_local|_fragment|_vertex|_local_fragment|_local_vertex)?\b",
             RegexOptions.Compiled | RegexOptions.Multiline);
         private static readonly Regex CBufferPerMaterialBlockRegex = new Regex(
-            @"CBUFFER_START\s*\(\s*UnityPerMaterial\s*\)([\s\S]*?)CBUFFER_END",
+            @"(?:CBUFFER_START\s*\(\s*UnityPerMaterial\s*\)([\s\S]*?)CBUFFER_END|\bcbuffer\s+UnityPerMaterial\b\s*(?::\s*register\s*\([^)]*\))?\s*\{([\s\S]*?)\})",
             RegexOptions.Compiled);
         private static readonly Regex PreprocessorCondRegex = new Regex(
             @"^\s*#\s*(?:if|ifdef|ifndef|elif|else)\b",
@@ -181,7 +181,7 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
             MatchCollection cbuffers = CBufferPerMaterialBlockRegex.Matches(uncommentedSource);
             for (int i = 0; i < cbuffers.Count; i++)
             {
-                string body = cbuffers[i].Groups[1].Value;
+                string body = cbuffers[i].Groups[1].Success ? cbuffers[i].Groups[1].Value : cbuffers[i].Groups[2].Value;
                 if (PreprocessorCondRegex.IsMatch(body))
                     return true;
             }
@@ -746,10 +746,12 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
             if (passCBufferCount <= 1)
                 return;
 
-            string firstNormalized = NormalizeCBufferContent(matches[0].Groups[1].Value);
+            string firstBody = matches[0].Groups[1].Success ? matches[0].Groups[1].Value : matches[0].Groups[2].Value;
+            string firstNormalized = NormalizeCBufferContent(firstBody);
             for (int i = 1; i < matches.Count; i++)
             {
-                string currentNormalized = NormalizeCBufferContent(matches[i].Groups[1].Value);
+                string curBody = matches[i].Groups[1].Success ? matches[i].Groups[1].Value : matches[i].Groups[2].Value;
+                string currentNormalized = NormalizeCBufferContent(curBody);
                 if (!string.Equals(firstNormalized, currentNormalized, StringComparison.Ordinal))
                 {
                     hasMismatch = true;
