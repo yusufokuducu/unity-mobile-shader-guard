@@ -585,7 +585,7 @@ Shader ""Custom/UrpLitSafeFix""
         }
 
         [Test]
-        public async Task McpBridge_And_LiveServer_HandleJsonRpcNotificationsSecurityAndPathTraversal()
+        public void McpBridge_And_LiveServer_HandleJsonRpcNotificationsSecurityAndPathTraversal()
         {
             string initRes = MobileShaderGuardMcpBridge.HandleJsonRpcRequest(
                 @"{""jsonrpc"":""2.0"",""id"":1,""method"":""initialize""}");
@@ -602,26 +602,29 @@ Shader ""Custom/UrpLitSafeFix""
                 @"{""jsonrpc"":""2.0"",""id"":3,""method"":""tools/call"",""params"":{""name"":""shader_guard.scan_directory"",""arguments"":{""rootDirectory"":""../Secret""}}}");
             StringAssert.Contains("-32602", traversalErr);
 
-            using (var server = new MobileShaderGuardMcpLiveServer(dispatchDirectlyOnBackgroundThreadForTests: true))
+            Task.Run(async () =>
             {
-                server.Start(0, "guard-token-xyz");
-                using (var http = new HttpClient())
+                using (var server = new MobileShaderGuardMcpLiveServer(dispatchDirectlyOnBackgroundThreadForTests: true))
                 {
-                    var unauth = await http.PostAsync(server.EndpointUrl, new StringContent(@"{""jsonrpc"":""2.0"",""id"":1,""method"":""ping""}", Encoding.UTF8, "application/json"));
-                    Assert.AreEqual(HttpStatusCode.Unauthorized, unauth.StatusCode);
-
-                    var okReq = new HttpRequestMessage(HttpMethod.Post, server.EndpointUrl)
+                    server.Start(0, "guard-token-xyz");
+                    using (var http = new HttpClient())
                     {
-                        Content = new StringContent(@"{""jsonrpc"":""2.0"",""id"":5,""method"":""tools/list""}", Encoding.UTF8, "application/json")
-                    };
-                    okReq.Headers.Add("Mcp-Session-Id", "guard-token-xyz");
-                    var okResp = await http.SendAsync(okReq);
-                    Assert.AreEqual(HttpStatusCode.OK, okResp.StatusCode);
-                    string body = await okResp.Content.ReadAsStringAsync();
-                    StringAssert.Contains("shader_guard.compile_audit_shader_asset", body);
-                    StringAssert.Contains("shader_guard.run_malioc_cycle_audit", body);
+                        var unauth = await http.PostAsync(server.EndpointUrl, new StringContent(@"{""jsonrpc"":""2.0"",""id"":1,""method"":""ping""}", Encoding.UTF8, "application/json"));
+                        Assert.AreEqual(HttpStatusCode.Unauthorized, unauth.StatusCode);
+
+                        var okReq = new HttpRequestMessage(HttpMethod.Post, server.EndpointUrl)
+                        {
+                            Content = new StringContent(@"{""jsonrpc"":""2.0"",""id"":5,""method"":""tools/list""}", Encoding.UTF8, "application/json")
+                        };
+                        okReq.Headers.Add("Mcp-Session-Id", "guard-token-xyz");
+                        var okResp = await http.SendAsync(okReq);
+                        Assert.AreEqual(HttpStatusCode.OK, okResp.StatusCode);
+                        string body = await okResp.Content.ReadAsStringAsync();
+                        StringAssert.Contains("shader_guard.compile_audit_shader_asset", body);
+                        StringAssert.Contains("shader_guard.run_malioc_cycle_audit", body);
+                    }
                 }
-            }
+            }).GetAwaiter().GetResult();
         }
 
         [Test]
