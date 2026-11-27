@@ -20,9 +20,13 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
     {
         public string assetPath;
         public string shaderName;
+        public int passCount;
         public int fp32DeclarationsCount;
         public int fp16DeclarationsCount;
         public float fp16Ratio;
+        public int fragmentFp32Count;
+        public int fragmentFp16Count;
+        public float fragmentFp16Ratio;
         public int alphaTestDiscardCount;
         public bool hasSvDepthOutput;
         public int textureSampleCount;
@@ -34,7 +38,9 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
         public int shaderFeatureDirectiveCount;
         public bool hasSrpBatcherCBuffer;
         public bool hasMismatchedSrpBatcherCBuffer;
+        public bool hasConditionalPreprocessorInCBuffer;
         public int cbufferPassCount;
+        public int compiledUnityPerMaterialBytes;
         public int estimatedKeywordBurstRiskScore;
         public int mobileReadinessScore;
         public MobileShaderHazardSeverity severity;
@@ -42,10 +48,10 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
     }
 
     /// <summary>
-    /// Static analyzer for ShaderLab (.shader) and HLSL (.hlsl/.cginc) source files targeting mobile TBDR GPUs.
-    /// Evaluates FP16 (half/real) vs FP32 (float) register pressure, Early-Z / HSR kill instructions (clip/discard/SV_Depth),
-    /// texture fetches inside loops, derivative/transcendental ALU pressure, SRP Batcher CBUFFER_START(UnityPerMaterial)
-    /// cross-pass layout consistency, and multi_compile variant explosion risk.
+    /// Static & stage-aware analyzer for ShaderLab (.shader) and HLSL (.hlsl/.cginc) source files targeting mobile TBDR GPUs.
+    /// Computes pass-wise summed variant permutations (multiplying within each pass, summing across passes),
+    /// stage-aware Vertex vs Fragment FP16 register pressure, Early-Z/HSR kill instructions, in-loop texture fetches,
+    /// and SRP Batcher CBUFFER_START(UnityPerMaterial) layout & conditional preprocessor hazards.
     /// </summary>
     public static class MobileHlslStaticAnalyzer
     {
@@ -53,6 +59,15 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
         private static readonly Regex HlslBlockRegex = new Regex(
             @"\b(?:HLSLPROGRAM|HLSLINCLUDE|CGPROGRAM|CGINCLUDE)\b([\s\S]*?)\b(?:ENDHLSL|ENDCG)\b",
             RegexOptions.Compiled);
+        private static readonly Regex IncludeBlockRegex = new Regex(
+            @"\b(?:HLSLINCLUDE|CGINCLUDE)\b([\s\S]*?)\b(?:ENDHLSL|ENDCG)\b",
+            RegexOptions.Compiled);
+        private static readonly Regex ProgramBlockRegex = new Regex(
+            @"\b(?:HLSLPROGRAM|CGPROGRAM)\b([\s\S]*?)\b(?:ENDHLSL|ENDCG)\b",
+            RegexOptions.Compiled);
+
+        private static readonly Regex PragmaVertexRegex = new Regex(@"^\s*#pragma\s+vertex\s+([A-Za-z_]\w*)", RegexOptions.Compiled | RegexOptions.Multiline);
+        private static readonly Regex PragmaFragmentRegex = new Regex(@"^\s*#pragma\s+fragment\s+([A-Za-z_]\w*)", RegexOptions.Compiled | RegexOptions.Multiline);
 
         private static readonly Regex Fp32Regex = new Regex(@"\bfloat(?:[1234](?:x[1234])?)?\b", RegexOptions.Compiled);
         private static readonly Regex Fp16Regex = new Regex(@"\b(?:half|real|fixed|min16float)(?:[1234](?:x[1234])?)?\b", RegexOptions.Compiled);
@@ -79,6 +94,9 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
         private static readonly Regex CBufferPerMaterialBlockRegex = new Regex(
             @"CBUFFER_START\s*\(\s*UnityPerMaterial\s*\)([\s\S]*?)CBUFFER_END",
             RegexOptions.Compiled);
+        private static readonly Regex PreprocessorCondRegex = new Regex(
+            @"^\s*#\s*(?:if|ifdef|ifndef|elif|else)\b",
+            RegexOptions.Compiled | RegexOptions.Multiline);
         private static readonly Regex ForOrWhileHeaderRegex = new Regex(
             @"(?:\[(?:unroll|loop)\s*(?:\(\s*\d+\s*\))?\s*\]\s*)?\b(for|while)\s*\(",
             RegexOptions.Compiled);
@@ -104,6 +122,7 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
                 assetPath = safePath,
                 shaderName = GetSafeShaderDefaultName(safePath),
                 fp16Ratio = 1f,
+                fragmentFp16Ratio = 1f,
                 mobileReadinessScore = 100
             };
 
@@ -113,24 +132,30 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
                 return result;
             }
 
-            // 1. Single-pass lexical scan to strip block/line comments while respecting string literals (e.g. "http://...")
             SanitizeCommentsAndStrings(rawSource, out string uncommentedWithStrings, out string cleanFullSource);
 
             Match nameMatch = ShaderNameRegex.Match(uncommentedWithStrings);
             if (nameMatch.Success)
                 result.shaderName = nameMatch.Groups[1].Value.Trim();
 
-            // 2. Strip disabled preprocessor blocks (#if 0 ... #endif) before HLSL extraction
-            string activeSource = StripDisabledPreprocessorBlocks(cleanFullSource);
+            // Check raw uncommented UnityPerMaterial blocks BEFORE #ifdef stripping to catch #ifdef inside CBUFFER
+            result.hasConditionalPreprocessorInCBuffer = DetectConditionalInUnityPerMaterial(cleanFullSource);
 
-            // 3. Extract HLSL/CG program blocks if present (.shader files contain ShaderLab Properties outside HLSLPROGRAM)
+            string activeSource = StripDisabledPreprocessorBlocks(cleanFullSource);
             string hlslCode = ExtractHlslCodeRegions(activeSource);
 
             result.fp32DeclarationsCount = Fp32Regex.Matches(hlslCode).Count;
             result.fp16DeclarationsCount = Fp16Regex.Matches(hlslCode).Count;
-
             int totalTypes = result.fp32DeclarationsCount + result.fp16DeclarationsCount;
             result.fp16Ratio = totalTypes > 0 ? (float)result.fp16DeclarationsCount / totalTypes : 1f;
+
+            // Stage-aware Vertex vs Fragment FP16 analysis: strip vertex function bodies so mandatory float4 SV_Position
+            // / UV transforms in vertex shaders do not falsely penalize clean half-precision fragment shaders.
+            string nonVertexHlsl = StripVertexStageFunctionBodies(hlslCode);
+            result.fragmentFp32Count = Fp32Regex.Matches(nonVertexHlsl).Count;
+            result.fragmentFp16Count = Fp16Regex.Matches(nonVertexHlsl).Count;
+            int fragTotal = result.fragmentFp32Count + result.fragmentFp16Count;
+            result.fragmentFp16Ratio = fragTotal > 0 ? (float)result.fragmentFp16Count / fragTotal : result.fp16Ratio;
 
             result.alphaTestDiscardCount = DiscardClipRegex.Matches(hlslCode).Count;
             result.hasSvDepthOutput = SvDepthOutputRegex.IsMatch(hlslCode);
@@ -141,240 +166,142 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
             AnalyzeLoopsAndInLoopTexSamples(hlslCode, out result.dynamicLoopCount, out result.textureSampleInLoopCount);
             AnalyzeSrpBatcherCBuffers(hlslCode, out result.hasSrpBatcherCBuffer, out result.cbufferPassCount, out result.hasMismatchedSrpBatcherCBuffer);
 
-            MatchCollection multiCompiles = MultiCompileFullRegex.Matches(hlslCode);
-            result.multiCompileDirectiveCount = multiCompiles.Count;
+            result.multiCompileDirectiveCount = MultiCompileFullRegex.Matches(hlslCode).Count;
             result.shaderFeatureDirectiveCount = ShaderFeatureRegex.Matches(hlslCode).Count;
 
-            result.estimatedKeywordBurstRiskScore = CalculateKeywordBurstMultiplier(multiCompiles);
+            // Pass-wise variant calculation: multiply pragmas within each pass, SUM across passes!
+            result.estimatedKeywordBurstRiskScore = CalculatePassWiseVariantBurstScore(activeSource, hlslCode, out result.passCount);
 
             EvaluateDiagnostics(result);
             return result;
         }
 
-        private static string GetSafeShaderDefaultName(string assetPath)
+        private static bool DetectConditionalInUnityPerMaterial(string uncommentedSource)
         {
-            try
+            MatchCollection cbuffers = CBufferPerMaterialBlockRegex.Matches(uncommentedSource);
+            for (int i = 0; i < cbuffers.Count; i++)
             {
-                string name = Path.GetFileNameWithoutExtension(assetPath);
-                return string.IsNullOrEmpty(name) ? "<Memory>" : name;
+                string body = cbuffers[i].Groups[1].Value;
+                if (PreprocessorCondRegex.IsMatch(body))
+                    return true;
             }
-            catch
-            {
-                return "<Memory>";
-            }
+            return false;
         }
 
-        /// <summary>
-        /// Single-pass lexical scanner that strips block (/* ... */) and line (// ...) comments
-        /// while respecting string literals ("...") so strings containing "//" or "/*" (e.g. URLs)
-        /// never corrupt comment removal or swallow subsequent HLSL code.
-        /// </summary>
-        public static void SanitizeCommentsAndStrings(
-            string rawSource,
-            out string uncommentedWithStrings,
-            out string uncommentedNoStrings)
+        private static string StripVertexStageFunctionBodies(string hlslCode)
         {
-            if (string.IsNullOrEmpty(rawSource))
+            var vertexEntryNames = new HashSet<string>(StringComparer.Ordinal);
+            MatchCollection vertPragmas = PragmaVertexRegex.Matches(hlslCode);
+            for (int i = 0; i < vertPragmas.Count; i++)
             {
-                uncommentedWithStrings = string.Empty;
-                uncommentedNoStrings = string.Empty;
-                return;
+                vertexEntryNames.Add(vertPragmas[i].Groups[1].Value);
             }
 
-            int len = rawSource.Length;
-            var sbWithStrings = new StringBuilder(len);
-            var sbNoStrings = new StringBuilder(len);
-            int i = 0;
-
-            while (i < len)
+            // Default common vertex entrypoint names if #pragma vertex is in an external include
+            MatchCollection fragPragmas = PragmaFragmentRegex.Matches(hlslCode);
+            bool hasExplicitStagePragmas = vertPragmas.Count > 0 || fragPragmas.Count > 0;
+            if (!hasExplicitStagePragmas)
             {
-                char c = rawSource[i];
-
-                // Block comment: /* ... */
-                if (c == '/' && i + 1 < len && rawSource[i + 1] == '*')
-                {
-                    sbWithStrings.Append(' ');
-                    sbNoStrings.Append(' ');
-                    i += 2;
-                    while (i < len)
-                    {
-                        if (rawSource[i] == '*' && i + 1 < len && rawSource[i + 1] == '/')
-                        {
-                            i += 2;
-                            break;
-                        }
-                        if (rawSource[i] == '\n')
-                        {
-                            sbWithStrings.Append('\n');
-                            sbNoStrings.Append('\n');
-                        }
-                        i++;
-                    }
-                    continue;
-                }
-
-                // Single-line comment: // ...
-                if (c == '/' && i + 1 < len && rawSource[i + 1] == '/')
-                {
-                    i += 2;
-                    while (i < len && rawSource[i] != '\n' && rawSource[i] != '\r')
-                    {
-                        i++;
-                    }
-                    continue;
-                }
-
-                // String literal: "..."
-                if (c == '"')
-                {
-                    sbWithStrings.Append('"');
-                    sbNoStrings.Append("\"\"");
-                    i++;
-                    while (i < len)
-                    {
-                        char sc = rawSource[i++];
-                        sbWithStrings.Append(sc);
-                        if (sc == '\\' && i < len)
-                        {
-                            sbWithStrings.Append(rawSource[i++]);
-                        }
-                        else if (sc == '"' || sc == '\n' || sc == '\r')
-                        {
-                            break;
-                        }
-                    }
-                    continue;
-                }
-
-                sbWithStrings.Append(c);
-                sbNoStrings.Append(c);
-                i++;
+                vertexEntryNames.Add("vert");
+                vertexEntryNames.Add("Vert");
             }
 
-            uncommentedWithStrings = sbWithStrings.ToString();
-            uncommentedNoStrings = sbNoStrings.ToString();
-        }
+            if (vertexEntryNames.Count == 0)
+                return hlslCode;
 
-        /// <summary>
-        /// Strips preprocessor blocks disabled via #if 0 / #if false while preserving #else / active #elif branches.
-        /// </summary>
-        public static string StripDisabledPreprocessorBlocks(string source)
-        {
-            if (string.IsNullOrEmpty(source))
-                return string.Empty;
-
-            var sb = new StringBuilder(source.Length);
-            // Stack tracks: (isParentActive, isCurrentBranchActive, hasSeenActiveBranch)
-            var stack = new Stack<(bool parentActive, bool branchActive, bool seenActive)>();
-            bool currentlyActive = true;
-
-            using (var reader = new StringReader(source))
+            var sb = new StringBuilder(hlslCode);
+            foreach (string vertName in vertexEntryNames)
             {
-                string line;
-                while ((line = reader.ReadLine()) != null)
+                var fnHeaderRegex = new Regex(
+                    $@"\b[A-Za-z_]\w*\s+{Regex.Escape(vertName)}\s*\(",
+                    RegexOptions.Compiled);
+
+                MatchCollection matches = fnHeaderRegex.Matches(sb.ToString());
+                for (int m = matches.Count - 1; m >= 0; m--)
                 {
-                    string trimmed = line.TrimStart();
-                    if (trimmed.StartsWith("#", StringComparison.Ordinal))
+                    string current = sb.ToString();
+                    int idx = matches[m].Index + matches[m].Length;
+                    int parenDepth = 1;
+                    while (idx < current.Length && parenDepth > 0)
                     {
-                        string directiveLine = trimmed.Substring(1).TrimStart();
-                        if (directiveLine.StartsWith("ifdef", StringComparison.Ordinal) ||
-                            directiveLine.StartsWith("ifndef", StringComparison.Ordinal))
-                        {
-                            stack.Push((currentlyActive, currentlyActive, currentlyActive));
-                            sb.AppendLine();
-                            continue;
-                        }
-                        if (directiveLine.StartsWith("if", StringComparison.Ordinal) &&
-                            (directiveLine.Length == 2 || char.IsWhiteSpace(directiveLine[2]) || directiveLine[2] == '('))
-                        {
-                            string expr = directiveLine.Substring(2).Trim();
-                            bool cond = !IsAlwaysFalsePreprocessorCondition(expr);
-                            bool branchActive = currentlyActive && cond;
-                            stack.Push((currentlyActive, branchActive, branchActive));
-                            currentlyActive = branchActive;
-                            sb.AppendLine();
-                            continue;
-                        }
-                        if (directiveLine.StartsWith("elif", StringComparison.Ordinal) &&
-                            (directiveLine.Length == 4 || char.IsWhiteSpace(directiveLine[4]) || directiveLine[4] == '('))
-                        {
-                            if (stack.Count > 0)
-                            {
-                                var top = stack.Pop();
-                                string expr = directiveLine.Substring(4).Trim();
-                                bool cond = !IsAlwaysFalsePreprocessorCondition(expr);
-                                bool branchActive = top.parentActive && !top.seenActive && cond;
-                                stack.Push((top.parentActive, branchActive, top.seenActive || branchActive));
-                                currentlyActive = branchActive;
-                            }
-                            sb.AppendLine();
-                            continue;
-                        }
-                        if (directiveLine.StartsWith("else", StringComparison.Ordinal) &&
-                            (directiveLine.Length == 4 || char.IsWhiteSpace(directiveLine[4])))
-                        {
-                            if (stack.Count > 0)
-                            {
-                                var top = stack.Pop();
-                                bool branchActive = top.parentActive && !top.seenActive;
-                                stack.Push((top.parentActive, branchActive, true));
-                                currentlyActive = branchActive;
-                            }
-                            sb.AppendLine();
-                            continue;
-                        }
-                        if (directiveLine.StartsWith("endif", StringComparison.Ordinal) &&
-                            (directiveLine.Length == 5 || char.IsWhiteSpace(directiveLine[5])))
-                        {
-                            if (stack.Count > 0)
-                            {
-                                var top = stack.Pop();
-                                currentlyActive = top.parentActive;
-                            }
-                            sb.AppendLine();
-                            continue;
-                        }
+                        char c = current[idx++];
+                        if (c == '(') parenDepth++;
+                        else if (c == ')') parenDepth--;
                     }
 
-                    if (currentlyActive)
-                        sb.AppendLine(line);
-                    else
-                        sb.AppendLine();
+                    // Advance past optional `: SV_Position` return semantic to opening '{'
+                    while (idx < current.Length && current[idx] != '{' && current[idx] != ';')
+                        idx++;
+
+                    if (idx < current.Length && current[idx] == '{')
+                    {
+                        int startRemove = matches[m].Index;
+                        int braceDepth = 1;
+                        idx++;
+                        while (idx < current.Length && braceDepth > 0)
+                        {
+                            char c = current[idx++];
+                            if (c == '{') braceDepth++;
+                            else if (c == '}') braceDepth--;
+                        }
+                        sb.Remove(startRemove, idx - startRemove);
+                    }
                 }
             }
 
             return sb.ToString();
         }
 
-        private static bool IsAlwaysFalsePreprocessorCondition(string expr)
+        private static int CalculatePassWiseVariantBurstScore(string activeSource, string fallbackHlsl, out int passCount)
         {
-            if (string.IsNullOrEmpty(expr))
-                return false;
-
-            while (expr.Length >= 2 && expr[0] == '(' && expr[expr.Length - 1] == ')')
+            MatchCollection programBlocks = ProgramBlockRegex.Matches(activeSource);
+            if (programBlocks.Count == 0)
             {
-                expr = expr.Substring(1, expr.Length - 2).Trim();
+                passCount = 1;
+                MatchCollection allMc = MultiCompileFullRegex.Matches(fallbackHlsl);
+                return CalculateBlockMultiplier(allMc);
             }
 
-            return string.Equals(expr, "0", StringComparison.Ordinal) ||
-                   string.Equals(expr, "false", StringComparison.OrdinalIgnoreCase);
-        }
+            passCount = programBlocks.Count;
 
-        private static string ExtractHlslCodeRegions(string cleanFullSource)
-        {
-            MatchCollection blocks = HlslBlockRegex.Matches(cleanFullSource);
-            if (blocks.Count == 0)
-                return cleanFullSource;
-
-            var sb = new StringBuilder(cleanFullSource.Length);
-            for (int i = 0; i < blocks.Count; i++)
+            // Shared HLSLINCLUDE / CGINCLUDE pragmas apply to every pass in the SubShader
+            long sharedIncludeMultiplier = 1;
+            bool hasSharedPragmas = false;
+            MatchCollection includeBlocks = IncludeBlockRegex.Matches(activeSource);
+            for (int i = 0; i < includeBlocks.Count; i++)
             {
-                sb.AppendLine(blocks[i].Groups[1].Value);
+                MatchCollection incMc = MultiCompileFullRegex.Matches(includeBlocks[i].Groups[1].Value);
+                if (incMc.Count > 0)
+                {
+                    hasSharedPragmas = true;
+                    sharedIncludeMultiplier = Math.Min(1048576L, sharedIncludeMultiplier * CalculateBlockMultiplier(incMc));
+                }
             }
-            return sb.ToString();
+
+            long totalVariantsAcrossPasses = 0;
+            bool anyMultiCompileFound = hasSharedPragmas;
+
+            for (int p = 0; p < programBlocks.Count; p++)
+            {
+                MatchCollection passMc = MultiCompileFullRegex.Matches(programBlocks[p].Groups[1].Value);
+                long passLocalMultiplier = 1;
+                if (passMc.Count > 0)
+                {
+                    anyMultiCompileFound = true;
+                    passLocalMultiplier = CalculateBlockMultiplier(passMc);
+                }
+
+                long passTotal = Math.Min(1048576L, sharedIncludeMultiplier * passLocalMultiplier);
+                if (passMc.Count > 0 || hasSharedPragmas)
+                {
+                    totalVariantsAcrossPasses = Math.Min(1048576L, totalVariantsAcrossPasses + passTotal);
+                }
+            }
+
+            return anyMultiCompileFound ? (int)totalVariantsAcrossPasses : 0;
         }
 
-        private static int CalculateKeywordBurstMultiplier(MatchCollection multiCompiles)
+        private static int CalculateBlockMultiplier(MatchCollection multiCompiles)
         {
             if (multiCompiles == null || multiCompiles.Count == 0)
                 return 0;
@@ -418,7 +345,6 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
                     for (int i = 0; i < rawTokens.Length; i++)
                     {
                         string tok = rawTokens[i];
-                        // Normalize multiple consecutive underscores ("__" -> "_") as single-no-keyword slot
                         if (tok.Trim('_').Length == 0)
                             uniqueTokens.Add("_");
                         else
@@ -433,6 +359,233 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
             return (int)variantRisk;
         }
 
+        private static string GetSafeShaderDefaultName(string assetPath)
+        {
+            try
+            {
+                string name = Path.GetFileNameWithoutExtension(assetPath);
+                return string.IsNullOrEmpty(name) ? "<Memory>" : name;
+            }
+            catch
+            {
+                return "<Memory>";
+            }
+        }
+
+        public static void SanitizeCommentsAndStrings(
+            string rawSource,
+            out string uncommentedWithStrings,
+            out string uncommentedNoStrings)
+        {
+            if (string.IsNullOrEmpty(rawSource))
+            {
+                uncommentedWithStrings = string.Empty;
+                uncommentedNoStrings = string.Empty;
+                return;
+            }
+
+            int len = rawSource.Length;
+            var sbWithStrings = new StringBuilder(len);
+            var sbNoStrings = new StringBuilder(len);
+            int i = 0;
+
+            while (i < len)
+            {
+                char c = rawSource[i];
+
+                if (c == '/' && i + 1 < len && rawSource[i + 1] == '*')
+                {
+                    sbWithStrings.Append(' ');
+                    sbNoStrings.Append(' ');
+                    i += 2;
+                    while (i < len)
+                    {
+                        if (rawSource[i] == '*' && i + 1 < len && rawSource[i + 1] == '/')
+                        {
+                            i += 2;
+                            break;
+                        }
+                        if (rawSource[i] == '\n')
+                        {
+                            sbWithStrings.Append('\n');
+                            sbNoStrings.Append('\n');
+                        }
+                        i++;
+                    }
+                    continue;
+                }
+
+                if (c == '/' && i + 1 < len && rawSource[i + 1] == '/')
+                {
+                    i += 2;
+                    while (i < len && rawSource[i] != '\n' && rawSource[i] != '\r')
+                        i++;
+                    continue;
+                }
+
+                if (c == '"')
+                {
+                    sbWithStrings.Append('"');
+                    sbNoStrings.Append("\"\"");
+                    i++;
+                    while (i < len)
+                    {
+                        char sc = rawSource[i++];
+                        sbWithStrings.Append(sc);
+                        if (sc == '\\' && i < len)
+                        {
+                            sbWithStrings.Append(rawSource[i++]);
+                        }
+                        else if (sc == '"' || sc == '\n' || sc == '\r')
+                        {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+
+                sbWithStrings.Append(c);
+                sbNoStrings.Append(c);
+                i++;
+            }
+
+            uncommentedWithStrings = sbWithStrings.ToString();
+            uncommentedNoStrings = sbNoStrings.ToString();
+        }
+
+        public static string StripDisabledPreprocessorBlocks(string source)
+        {
+            if (string.IsNullOrEmpty(source))
+                return string.Empty;
+
+            var sb = new StringBuilder(source.Length);
+            var stack = new Stack<(bool parentActive, bool branchActive, bool seenActive, bool isSymbolic)>();
+            bool currentlyActive = true;
+
+            using (var reader = new StringReader(source))
+            {
+                string line;
+                while ((line = reader.ReadLine()) != null)
+                {
+                    string trimmed = line.TrimStart();
+                    if (trimmed.StartsWith("#", StringComparison.Ordinal))
+                    {
+                        string directiveLine = trimmed.Substring(1).TrimStart();
+                        if (directiveLine.StartsWith("ifdef", StringComparison.Ordinal) ||
+                            directiveLine.StartsWith("ifndef", StringComparison.Ordinal))
+                        {
+                            // Both branches of #ifdef / #ifndef are reachable across shader variants
+                            stack.Push((currentlyActive, currentlyActive, false, true));
+                            sb.AppendLine();
+                            continue;
+                        }
+                        if (directiveLine.StartsWith("if", StringComparison.Ordinal) &&
+                            (directiveLine.Length == 2 || char.IsWhiteSpace(directiveLine[2]) || directiveLine[2] == '('))
+                        {
+                            string expr = directiveLine.Substring(2).Trim();
+                            bool isFalse = IsAlwaysFalsePreprocessorCondition(expr);
+                            bool isTrue = IsAlwaysTruePreprocessorCondition(expr);
+                            bool isSymbolic = !isFalse && !isTrue;
+                            bool branchActive = currentlyActive && !isFalse;
+                            stack.Push((currentlyActive, branchActive, isTrue && branchActive, isSymbolic));
+                            currentlyActive = branchActive;
+                            sb.AppendLine();
+                            continue;
+                        }
+                        if (directiveLine.StartsWith("elif", StringComparison.Ordinal) &&
+                            (directiveLine.Length == 4 || char.IsWhiteSpace(directiveLine[4]) || directiveLine[4] == '('))
+                        {
+                            if (stack.Count > 0)
+                            {
+                                var top = stack.Pop();
+                                string expr = directiveLine.Substring(4).Trim();
+                                bool isFalse = IsAlwaysFalsePreprocessorCondition(expr);
+                                bool isTrue = IsAlwaysTruePreprocessorCondition(expr);
+                                bool branchActive = top.parentActive && (top.isSymbolic || !top.seenActive) && !isFalse;
+                                stack.Push((top.parentActive, branchActive, top.seenActive || (isTrue && branchActive), top.isSymbolic || (!isFalse && !isTrue)));
+                                currentlyActive = branchActive;
+                            }
+                            sb.AppendLine();
+                            continue;
+                        }
+                        if (directiveLine.StartsWith("else", StringComparison.Ordinal) &&
+                            (directiveLine.Length == 4 || char.IsWhiteSpace(directiveLine[4])))
+                        {
+                            if (stack.Count > 0)
+                            {
+                                var top = stack.Pop();
+                                bool branchActive = top.parentActive && (top.isSymbolic || !top.seenActive);
+                                stack.Push((top.parentActive, branchActive, true, top.isSymbolic));
+                                currentlyActive = branchActive;
+                            }
+                            sb.AppendLine();
+                            continue;
+                        }
+                        if (directiveLine.StartsWith("endif", StringComparison.Ordinal) &&
+                            (directiveLine.Length == 5 || char.IsWhiteSpace(directiveLine[5])))
+                        {
+                            if (stack.Count > 0)
+                            {
+                                var top = stack.Pop();
+                                currentlyActive = top.parentActive;
+                            }
+                            sb.AppendLine();
+                            continue;
+                        }
+                    }
+
+                    if (currentlyActive)
+                        sb.AppendLine(line);
+                    else
+                        sb.AppendLine();
+                }
+            }
+
+            return sb.ToString();
+        }
+
+        private static bool IsAlwaysFalsePreprocessorCondition(string expr)
+        {
+            if (string.IsNullOrEmpty(expr))
+                return false;
+
+            while (expr.Length >= 2 && expr[0] == '(' && expr[expr.Length - 1] == ')')
+            {
+                expr = expr.Substring(1, expr.Length - 2).Trim();
+            }
+
+            return string.Equals(expr, "0", StringComparison.Ordinal) ||
+                   string.Equals(expr, "false", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsAlwaysTruePreprocessorCondition(string expr)
+        {
+            if (string.IsNullOrEmpty(expr))
+                return false;
+
+            while (expr.Length >= 2 && expr[0] == '(' && expr[expr.Length - 1] == ')')
+            {
+                expr = expr.Substring(1, expr.Length - 2).Trim();
+            }
+
+            return string.Equals(expr, "1", StringComparison.Ordinal) ||
+                   string.Equals(expr, "true", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string ExtractHlslCodeRegions(string cleanFullSource)
+        {
+            MatchCollection blocks = HlslBlockRegex.Matches(cleanFullSource);
+            if (blocks.Count == 0)
+                return cleanFullSource;
+
+            var sb = new StringBuilder(cleanFullSource.Length);
+            for (int i = 0; i < blocks.Count; i++)
+            {
+                sb.AppendLine(blocks[i].Groups[1].Value);
+            }
+            return sb.ToString();
+        }
+
         private static void AnalyzeLoopsAndInLoopTexSamples(string hlslCode, out int dynamicLoopCount, out int texInLoopCount)
         {
             dynamicLoopCount = 0;
@@ -441,13 +594,11 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
             var bodySpans = new List<(int start, int end)>();
             var doWhileTailPositions = new HashSet<int>();
 
-            // 1. Detect do { ... } while (...); loops
             MatchCollection doMatches = DoLoopHeaderRegex.Matches(hlslCode);
             for (int i = 0; i < doMatches.Count; i++)
             {
                 Match dm = doMatches[i];
                 int afterDo = dm.Index + dm.Length;
-                // Ensure 'do' is followed by '{' or whitespace then '{'
                 int probe = afterDo;
                 while (probe < hlslCode.Length && char.IsWhiteSpace(hlslCode[probe]))
                     probe++;
@@ -472,7 +623,6 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
                 }
             }
 
-            // 2. Detect for (...) and while (...) loops
             MatchCollection loops = ForOrWhileHeaderRegex.Matches(hlslCode);
             for (int i = 0; i < loops.Count; i++)
             {
@@ -483,9 +633,7 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
 
                 bool hasUnrollAttribute = m.Value.IndexOf("unroll", StringComparison.OrdinalIgnoreCase) >= 0;
                 if (!hasUnrollAttribute)
-                {
                     dynamicLoopCount++;
-                }
 
                 if (TryExtractLoopBodySpanAfterHeaderParen(hlslCode, m.Index + m.Length, out int bodyStart, out int bodyEnd))
                 {
@@ -496,7 +644,6 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
             if (bodySpans.Count == 0)
                 return;
 
-            // Merge overlapping/nested loop spans so nested loops never double-count texture samples
             bodySpans.Sort((a, b) => a.start != b.start ? a.start.CompareTo(b.start) : a.end.CompareTo(b.end));
             var merged = new List<(int start, int end)>(bodySpans.Count);
             var cur = bodySpans[0];
@@ -504,9 +651,7 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
             {
                 var next = bodySpans[i];
                 if (next.start <= cur.end)
-                {
                     cur = (cur.start, Math.Max(cur.end, next.end));
-                }
                 else
                 {
                     merged.Add(cur);
@@ -621,18 +766,19 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
             return PunctuationSpaceNormalizeRegex.Replace(collapsed, "$1").Trim();
         }
 
-        private static void EvaluateDiagnostics(ShaderSourceAuditResult r)
+        internal static void EvaluateDiagnostics(ShaderSourceAuditResult r)
         {
+            r.diagnostics.Clear();
             r.severity = MobileShaderHazardSeverity.Good;
             int scorePenalty = 0;
 
-            if (r.fp32DeclarationsCount > 8 && r.fp16Ratio < 0.35f)
+            if (r.fragmentFp32Count > 8 && r.fragmentFp16Ratio < 0.35f)
             {
                 r.severity = MaxSeverity(r.severity, MobileShaderHazardSeverity.Warning);
                 scorePenalty += 22;
                 r.diagnostics.Add(
-                    $"LOW FP16 USAGE ({r.fp16Ratio * 100f:F0}% half/real vs {r.fp32DeclarationsCount} float tokens): " +
-                    "Excessive 32-bit float registers halve ALU occupancy and warp count on ARM Mali and Adreno GPUs. Prefer half/real for colors, normals, and lighting.");
+                    $"LOW FRAGMENT FP16 USAGE ({r.fragmentFp16Ratio * 100f:F0}% half/real vs {r.fragmentFp32Count} fragment float tokens): " +
+                    "Excessive 32-bit float registers in fragment stage halve ALU occupancy and warp count on ARM Mali and Adreno GPUs. Prefer half/real for colors, normals, and lighting.");
             }
 
             if (r.alphaTestDiscardCount > 0)
@@ -650,6 +796,14 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
                 scorePenalty += 30;
                 r.diagnostics.Add(
                     "SV_DEPTH OUTPUT HAZARD: Writing custom fragment depth (SV_Depth) completely disables hardware Early-Z and TBDR Hidden Surface Removal across the entire draw call.");
+            }
+
+            if (r.hasConditionalPreprocessorInCBuffer)
+            {
+                r.severity = MaxSeverity(r.severity, MobileShaderHazardSeverity.Critical);
+                scorePenalty += 25;
+                r.diagnostics.Add(
+                    "CONDITIONAL #IFDEF INSIDE UnityPerMaterial: Preprocessor #if/#ifdef branches inside CBUFFER_START(UnityPerMaterial) alter constant buffer layout across variants and break SRP Batcher! Declare all properties unconditionally.");
             }
 
             if (r.hasMismatchedSrpBatcherCBuffer)
@@ -673,15 +827,15 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
                 r.severity = MaxSeverity(r.severity, MobileShaderHazardSeverity.Critical);
                 scorePenalty += 35;
                 r.diagnostics.Add(
-                    $"VARIANT EXPLOSION RISK ({r.multiCompileDirectiveCount} #pragma multi_compile directives, ~{r.estimatedKeywordBurstRiskScore}x permutation multiplier): " +
-                    "Convert artist-toggled keywords to #pragma shader_feature_local or strip unused keywords via MobileShaderStripProfile.");
+                    $"VARIANT EXPLOSION RISK ({r.multiCompileDirectiveCount} #pragma multi_compile directives across {Math.Max(1, r.passCount)} pass(es), ~{r.estimatedKeywordBurstRiskScore} total variants): " +
+                    "Convert artist-toggled keywords to #pragma shader_feature_local and strip unused global URP keywords via MobileShaderStripProfile.");
             }
             else if (r.estimatedKeywordBurstRiskScore >= 16)
             {
                 r.severity = MaxSeverity(r.severity, MobileShaderHazardSeverity.Advisory);
                 scorePenalty += 10;
                 r.diagnostics.Add(
-                    $"MODERATE VARIANT MULTIPLIER (~{r.estimatedKeywordBurstRiskScore}x from {r.multiCompileDirectiveCount} #pragma multi_compile directives): " +
+                    $"MODERATE VARIANT COUNT (~{r.estimatedKeywordBurstRiskScore} variants across {Math.Max(1, r.passCount)} pass(es)): " +
                     "Prefer _local or _fragment suffixes where applicable.");
             }
 
@@ -722,14 +876,14 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
 
             if (r.diagnostics.Count == 0)
             {
-                r.diagnostics.Add("Clean mobile shader profile: Good FP16 usage, no Early-Z hazards, and controlled keyword permutations.");
+                r.diagnostics.Add("Clean mobile shader profile: Good fragment FP16 usage, no Early-Z hazards, and controlled pass-wise keyword permutations.");
             }
         }
 
         public static string ExportAuditResultsToCsv(IReadOnlyList<ShaderSourceAuditResult> results)
         {
-            var sb = new StringBuilder((results != null ? results.Count : 0) * 128 + 128);
-            sb.AppendLine("shader_name,asset_path,severity,score,fp16_ratio,fp16_count,fp32_count,clip_discard,sv_depth,tex_samples,tex_in_loop,multi_compile,variant_multiplier,srp_cbuffer,cbuffer_mismatch");
+            var sb = new StringBuilder((results != null ? results.Count : 0) * 140 + 160);
+            sb.AppendLine("shader_name,asset_path,severity,score,fp16_ratio,frag_fp16_ratio,fp16_count,fp32_count,clip_discard,sv_depth,tex_samples,tex_in_loop,multi_compile,pass_count,variant_count,srp_cbuffer,cbuffer_mismatch");
             if (results == null) return sb.ToString();
 
             for (int i = 0; i < results.Count; i++)
@@ -741,6 +895,7 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
                   .Append(r.severity).Append(',')
                   .Append(r.mobileReadinessScore).Append(',')
                   .Append(r.fp16Ratio.ToString("F3", CultureInfo.InvariantCulture)).Append(',')
+                  .Append(r.fragmentFp16Ratio.ToString("F3", CultureInfo.InvariantCulture)).Append(',')
                   .Append(r.fp16DeclarationsCount).Append(',')
                   .Append(r.fp32DeclarationsCount).Append(',')
                   .Append(r.alphaTestDiscardCount).Append(',')
@@ -748,6 +903,7 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
                   .Append(r.textureSampleCount).Append(',')
                   .Append(r.textureSampleInLoopCount).Append(',')
                   .Append(r.multiCompileDirectiveCount).Append(',')
+                  .Append(Math.Max(1, r.passCount)).Append(',')
                   .Append(r.estimatedKeywordBurstRiskScore).Append(',')
                   .Append(r.hasSrpBatcherCBuffer).Append(',')
                   .AppendLine(r.hasMismatchedSrpBatcherCBuffer.ToString());
@@ -758,7 +914,7 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
         public static string ExportAuditResultsToMarkdown(IReadOnlyList<ShaderSourceAuditResult> results)
         {
             var sb = new StringBuilder();
-            sb.AppendLine("# Mobile Shader Guard — Static HLSL Audit Report");
+            sb.AppendLine("# Mobile Shader Guard — Static & Compiler HLSL Audit Report");
             sb.AppendLine();
             if (results == null || results.Count == 0)
             {
@@ -782,7 +938,7 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
             sb.AppendLine($"- **Total Files Audited**: {results.Count}");
             sb.AppendLine($"- **Critical**: {critical} | **Warning**: {warning} | **Advisory**: {advisory} | **Good**: {good}");
             sb.AppendLine();
-            sb.AppendLine("| Shader | Severity | Score | FP16 % | Clip/Discard | Variant Risk | SRP CBuffer |");
+            sb.AppendLine("| Shader | Severity | Score | Frag FP16 % | Clip/Discard | Pass Variants | SRP CBuffer |");
             sb.AppendLine("|---|---:|---:|---:|---:|---:|---|");
 
             for (int i = 0; i < results.Count; i++)
@@ -791,10 +947,10 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
                 if (r == null) continue;
                 string cbufferState = r.hasMismatchedSrpBatcherCBuffer
                     ? "MISMATCH"
-                    : (r.hasSrpBatcherCBuffer ? "Yes" : "No");
+                    : (r.hasConditionalPreprocessorInCBuffer ? "CONDITIONAL" : (r.hasSrpBatcherCBuffer ? "Yes" : "No"));
                 sb.Append("| `").Append(r.shaderName).Append("` | **").Append(r.severity).Append("** | ")
                   .Append(r.mobileReadinessScore).Append("/100 | ")
-                  .Append((r.fp16Ratio * 100f).ToString("F0", CultureInfo.InvariantCulture)).Append("% | ")
+                  .Append((r.fragmentFp16Ratio * 100f).ToString("F0", CultureInfo.InvariantCulture)).Append("% | ")
                   .Append(r.alphaTestDiscardCount).Append(" | ")
                   .Append(r.estimatedKeywordBurstRiskScore).Append("x | ")
                   .Append(cbufferState).AppendLine(" |");
@@ -803,15 +959,15 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
             return sb.ToString();
         }
 
-        private static string EscapeCsv(string input)
-        {
-            if (string.IsNullOrEmpty(input)) return string.Empty;
-            return input.Replace("\"", "\"\"");
-        }
-
         private static MobileShaderHazardSeverity MaxSeverity(MobileShaderHazardSeverity a, MobileShaderHazardSeverity b)
         {
             return a > b ? a : b;
+        }
+
+        private static string EscapeCsv(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return string.Empty;
+            return s.Replace("\"", "\"\"");
         }
     }
 }

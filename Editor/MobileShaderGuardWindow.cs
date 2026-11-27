@@ -8,26 +8,92 @@ using UnityEngine.UIElements;
 
 namespace YusufOkuducu.MobileShaderGuard.Editor
 {
+    /// <summary>
+    /// Zero-GC Painter2D stacked horizontal severity distribution chart.
+    /// </summary>
+    public sealed class ShaderSeverityChartElement : VisualElement
+    {
+        private ShaderGuardHeatmapSummary _summary;
+
+        public ShaderSeverityChartElement()
+        {
+            name = "severity-painter-chart";
+            AddToClassList("severity-painter-bar");
+            generateVisualContent += OnGenerateVisualContent;
+        }
+
+        public void SetSummary(ShaderGuardHeatmapSummary summary)
+        {
+            _summary = summary;
+            MarkDirtyRepaint();
+        }
+
+        private void OnGenerateVisualContent(MeshGenerationContext ctx)
+        {
+            float w = contentRect.width;
+            float h = contentRect.height;
+            if (w < 2f || h < 2f)
+                return;
+
+            Painter2D p = ctx.painter2D;
+            DrawRect(p, 0f, 0f, w, h, new Color(0.12f, 0.12f, 0.14f, 1f));
+
+            if (_summary.totalShaders <= 0)
+                return;
+
+            float x = 0f;
+            x += DrawSegment(p, x, w * _summary.criticalRatio, h, MobileShaderGuardWindow.GetSeverityColor(MobileShaderHazardSeverity.Critical));
+            x += DrawSegment(p, x, w * _summary.warningRatio, h, MobileShaderGuardWindow.GetSeverityColor(MobileShaderHazardSeverity.Warning));
+            x += DrawSegment(p, x, w * _summary.advisoryRatio, h, MobileShaderGuardWindow.GetSeverityColor(MobileShaderHazardSeverity.Advisory));
+            DrawSegment(p, x, Mathf.Max(0f, w - x), h, MobileShaderGuardWindow.GetSeverityColor(MobileShaderHazardSeverity.Good));
+        }
+
+        private static float DrawSegment(Painter2D p, float x, float segW, float h, Color col)
+        {
+            if (segW <= 0.1f) return 0f;
+            DrawRect(p, x, 0f, segW, h, col);
+            return segW;
+        }
+
+        private static void DrawRect(Painter2D p, float x, float y, float w, float h, Color col)
+        {
+            p.fillColor = col;
+            p.BeginPath();
+            p.MoveTo(new Vector2(x, y));
+            p.LineTo(new Vector2(x + w, y));
+            p.LineTo(new Vector2(x + w, y + h));
+            p.LineTo(new Vector2(x, y + h));
+            p.ClosePath();
+            p.Fill();
+        }
+    }
+
     public sealed class MobileShaderGuardWindow : EditorWindow
     {
         private readonly List<ShaderSourceAuditResult> _results = new List<ShaderSourceAuditResult>();
+        private readonly List<ShaderSourceAuditResult> _filteredCache = new List<ShaderSourceAuditResult>();
         private Vector2 _scroll;
         private MobileShaderHazardSeverity _minFilterSeverity = MobileShaderHazardSeverity.Good;
         private string _searchFilter = string.Empty;
+        private ShaderAutoFixReport _previewFixReport;
 
-        // UI Toolkit containers
         private VisualElement _heatmapContainer;
-        private ScrollView _resultsListScroll;
+        private ShaderSeverityChartElement _severityChart;
+        private MultiColumnListView _resultsTable;
+        private Label _diffPreviewLabel;
+        private Label _mcpStatusLabel;
 
         public IReadOnlyList<ShaderSourceAuditResult> Results => _results;
         public string SearchFilter => _searchFilter;
         public MobileShaderHazardSeverity MinimumSeverityFilter => _minFilterSeverity;
+        public MultiColumnListView VirtualizedTableView => _resultsTable;
+        public ShaderAutoFixReport LatestDiffPreview => _previewFixReport;
 
         [MenuItem("Window/Analysis/Mobile Shader Guard & HLSL Analyzer")]
         public static void ShowWindow()
         {
             var win = GetWindow<MobileShaderGuardWindow>("Mobile Shader Guard");
-            win.minSize = new Vector2(720f, 520f);
+            win.minSize = new Vector2(780f, 560f);
             win.Show();
         }
 
@@ -38,29 +104,24 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
                 return;
 
             root.Clear();
-            root.style.paddingTop = 8f;
-            root.style.paddingBottom = 8f;
-            root.style.paddingLeft = 10f;
-            root.style.paddingRight = 10f;
+            ApplyThemeStyleSheet(root);
+            root.AddToClassList("guard-root");
+            root.AddToClassList(EditorGUIUtility.isProSkin ? "theme-dark" : "theme-light");
 
-            var titleLabel = new Label("Mobile Shader Guard — Static HLSL Analyzer, Heatmap & Variant Stripper")
+            var titleLabel = new Label("Mobile Shader Guard — Compiler & Stage-Aware HLSL Analyzer (v2.0)")
             {
                 name = "header-title"
             };
-            titleLabel.style.fontSize = 15f;
-            titleLabel.style.marginBottom = 4f;
+            titleLabel.AddToClassList("header-title");
             root.Add(titleLabel);
 
             var infoBox = new HelpBox(
-                "Scans project .shader, .hlsl, and .cginc files for Mobile TBDR GPU anti-patterns: FP32 vs FP16 register pressure, clip/discard/SV_Depth Early-Z/HSR breaks, in-loop texture fetches, SRP Batcher cross-pass CBUFFER mismatches, and multi_compile variant explosion.",
+                "Audits .shader, .shadergraph, .hlsl, and .cginc assets via ShaderUtil.GetShaderData + stage-aware HLSL analysis: Fragment FP16 register pressure, Early-Z clip/discard/SV_Depth, SRP Batcher CBUFFER/#ifdef mismatches, pass-wise variant counts, and Diff-Previewed safe auto-fixes.",
                 HelpBoxMessageType.Info);
-            infoBox.style.marginBottom = 8f;
             root.Add(infoBox);
 
-            // Action Toolbar Row
             var toolbarRow = new VisualElement { name = "action-toolbar" };
-            toolbarRow.style.flexDirection = FlexDirection.Row;
-            toolbarRow.style.marginBottom = 8f;
+            toolbarRow.AddToClassList("toolbar-row");
 
             var scanBtn = new Button(() =>
             {
@@ -69,47 +130,54 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
             })
             {
                 name = "btn-scan",
-                text = "Scan All Project Shaders & HLSL"
+                text = "Scan Shaders & ShaderGraphs"
             };
-            scanBtn.style.height = 28f;
-            scanBtn.style.flexGrow = 1f;
-            scanBtn.style.marginRight = 4f;
+            scanBtn.AddToClassList("toolbar-btn");
 
             var profileBtn = new Button(EnsureOrSelectStripProfile)
             {
                 name = "btn-strip-profile",
-                text = "Create / Select Strip Profile Asset"
+                text = "Strip Profile Asset"
             };
-            profileBtn.style.height = 28f;
-            profileBtn.style.flexGrow = 1f;
-            profileBtn.style.marginRight = 4f;
+            profileBtn.AddToClassList("toolbar-btn");
+
+            var mcpBtn = new Button(() =>
+            {
+                MobileShaderGuardMcpLiveServer.ToggleSharedServerMenu();
+                UpdateMcpStatusBadge();
+            })
+            {
+                name = "btn-toggle-mcp",
+                text = "Toggle Live MCP Server"
+            };
+            mcpBtn.AddToClassList("toolbar-btn");
 
             var exportBtn = new Button(ExportReports)
             {
                 name = "btn-export",
-                text = "Export MD / CSV / MCP JSON"
+                text = "Export MD / CSV / JSON"
             };
-            exportBtn.style.height = 28f;
-            exportBtn.style.flexGrow = 1f;
+            exportBtn.AddToClassList("toolbar-btn-last");
 
             toolbarRow.Add(scanBtn);
             toolbarRow.Add(profileBtn);
+            toolbarRow.Add(mcpBtn);
             toolbarRow.Add(exportBtn);
             root.Add(toolbarRow);
 
-            // Interactive Search & Severity Filter Row
+            _mcpStatusLabel = new Label { name = "mcp-status-label" };
+            _mcpStatusLabel.AddToClassList("meta-label");
+            root.Add(_mcpStatusLabel);
+            UpdateMcpStatusBadge();
+
             var filterRow = new VisualElement { name = "filter-row" };
-            filterRow.style.flexDirection = FlexDirection.Row;
-            filterRow.style.alignItems = Align.Center;
-            filterRow.style.marginBottom = 8f;
+            filterRow.AddToClassList("toolbar-row");
 
             var searchField = new TextField("Search Shader / Diagnostic")
             {
                 name = "search-field",
                 value = _searchFilter
             };
-            searchField.style.flexGrow = 1f;
-            searchField.style.marginRight = 8f;
             searchField.RegisterValueChangedCallback(evt =>
             {
                 _searchFilter = evt.newValue ?? string.Empty;
@@ -123,17 +191,170 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
             AddSeverityFilterButton(filterRow, "Critical", MobileShaderHazardSeverity.Critical);
             root.Add(filterRow);
 
-            // Visual Heatmap & Readiness Summary Container
             _heatmapContainer = new VisualElement { name = "heatmap-container" };
-            _heatmapContainer.style.marginBottom = 8f;
             root.Add(_heatmapContainer);
 
-            // Scrollable Shader Cards List
-            _resultsListScroll = new ScrollView { name = "results-scroll" };
-            _resultsListScroll.style.flexGrow = 1f;
-            root.Add(_resultsListScroll);
+            _resultsTable = BuildVirtualizedShaderTable();
+            root.Add(_resultsTable);
+
+            var diffActionRow = new VisualElement { name = "diff-action-row" };
+            diffActionRow.AddToClassList("toolbar-row");
+            var applyDiffBtn = new Button(() => ApplyPreviewedFixToDisk())
+            {
+                name = "btn-apply-diff",
+                text = "Apply Previewed Safe Auto-Fix to File"
+            };
+            applyDiffBtn.AddToClassList("toolbar-btn-last");
+            diffActionRow.Add(applyDiffBtn);
+            root.Add(diffActionRow);
+
+            var diffBox = new ScrollView { name = "diff-preview-scroll" };
+            diffBox.AddToClassList("diff-preview-box");
+            _diffPreviewLabel = new Label("Select a .shader/.hlsl row and click 'Preview Diff' to inspect safe auto-fix changes before saving.")
+            {
+                name = "diff-preview-label"
+            };
+            _diffPreviewLabel.AddToClassList("meta-label");
+            diffBox.Add(_diffPreviewLabel);
+            root.Add(diffBox);
 
             RefreshUiToolkitView();
+        }
+
+        private MultiColumnListView BuildVirtualizedShaderTable()
+        {
+            var table = new MultiColumnListView
+            {
+                name = "shader-results-table",
+                fixedItemHeight = 26f,
+                virtualizationMethod = CollectionVirtualizationMethod.FixedHeight,
+                selectionType = SelectionType.Single,
+                showAlternatingRowBackgrounds = AlternatingRowBackground.ContentOnly
+            };
+            table.AddToClassList("virtualized-table");
+
+            AddColumn(table, "severity", "Severity", 78f, false, i => _filteredCache[i].severity.ToString());
+            AddColumn(table, "shader", "Shader / Path", 210f, true, i => $"{_filteredCache[i].shaderName} ({_filteredCache[i].assetPath})");
+            AddColumn(table, "score", "Score", 62f, false, i => $"{_filteredCache[i].mobileReadinessScore}/100");
+            AddColumn(table, "fp16", "Frag FP16", 76f, false, i => $"{(_filteredCache[i].fragmentFp16Ratio * 100f):F0}%");
+            AddColumn(table, "variants", "Pass Variants", 95f, false, i => $"{_filteredCache[i].estimatedKeywordBurstRiskScore}x ({Math.Max(1, _filteredCache[i].passCount)}P)");
+            AddColumn(table, "cbuffer", "SRP CBuffer", 96f, false, i =>
+                _filteredCache[i].hasMismatchedSrpBatcherCBuffer ? "MISMATCH"
+                : (_filteredCache[i].hasConditionalPreprocessorInCBuffer ? "CONDITIONAL"
+                : (_filteredCache[i].hasSrpBatcherCBuffer ? "OK" : "Missing")));
+
+            var actionCol = new Column
+            {
+                name = "actions",
+                title = "Diff / Fix",
+                width = 96f,
+                minWidth = 80f,
+                stretchable = false,
+                makeCell = () =>
+                {
+                    var btn = new Button { text = "Preview Diff" };
+                    btn.clicked += () =>
+                    {
+                        if (btn.userData is string targetPath && !string.IsNullOrEmpty(targetPath))
+                            PreviewShaderDiffFromFile(targetPath);
+                    };
+                    return btn;
+                },
+                bindCell = (el, index) =>
+                {
+                    if (el is Button btn)
+                    {
+                        btn.userData = (index >= 0 && index < _filteredCache.Count) ? _filteredCache[index].assetPath : null;
+                    }
+                }
+            };
+            table.columns.Add(actionCol);
+
+            table.itemsSource = _filteredCache;
+            return table;
+        }
+
+        private static void AddColumn(
+            MultiColumnListView table,
+            string colName,
+            string title,
+            float width,
+            bool stretchable,
+            Func<int, string> selector)
+        {
+            table.columns.Add(new Column
+            {
+                name = colName,
+                title = title,
+                width = width,
+                minWidth = 50f,
+                stretchable = stretchable,
+                makeCell = () =>
+                {
+                    var l = new Label();
+                    l.AddToClassList("cell-label");
+                    return l;
+                },
+                bindCell = (el, idx) =>
+                {
+                    if (el is Label l && idx >= 0 && table.itemsSource != null && idx < table.itemsSource.Count)
+                        l.text = selector(idx) ?? string.Empty;
+                }
+            });
+        }
+
+        public bool ApplyPreviewedFixToDisk()
+        {
+            if (_previewFixReport == null || !_previewFixReport.modified ||
+                string.IsNullOrEmpty(_previewFixReport.assetPath) || !File.Exists(_previewFixReport.assetPath))
+            {
+                return false;
+            }
+
+            File.WriteAllText(_previewFixReport.assetPath, _previewFixReport.patchedSource, Encoding.UTF8);
+            AssetDatabase.ImportAsset(_previewFixReport.assetPath);
+            ScanProjectShaders();
+            RefreshUiToolkitView();
+            return true;
+        }
+
+        public ShaderAutoFixReport PreviewShaderDiff(string rawSource, string assetPath = "<Memory>")
+        {
+            _previewFixReport = MobileShaderGuardMcpBridge.AutoFixShaderSource(rawSource, assetPath);
+            if (_diffPreviewLabel != null)
+            {
+                _diffPreviewLabel.text = _previewFixReport.modified
+                    ? _previewFixReport.unifiedDiff
+                    : $"No auto-fixable HLSL changes required for {assetPath}.";
+            }
+            return _previewFixReport;
+        }
+
+        private void PreviewShaderDiffFromFile(string assetPath)
+        {
+            if (string.IsNullOrEmpty(assetPath) || !File.Exists(assetPath))
+                return;
+            PreviewShaderDiff(File.ReadAllText(assetPath), assetPath);
+        }
+
+        private void UpdateMcpStatusBadge()
+        {
+            if (_mcpStatusLabel == null) return;
+            MobileShaderGuardMcpLiveServer srv = MobileShaderGuardMcpLiveServer.Shared;
+            _mcpStatusLabel.text = srv.IsRunning
+                ? $"Live Loopback MCP Server: ONLINE at {srv.EndpointUrl}"
+                : "Live Loopback MCP Server: Stopped (Click 'Toggle Live MCP Server' or use `unity mcp`)";
+        }
+
+        private static void ApplyThemeStyleSheet(VisualElement root)
+        {
+            string[] guids = AssetDatabase.FindAssets("ShaderGuardTheme t:StyleSheet");
+            if (guids != null && guids.Length > 0)
+            {
+                var sheet = AssetDatabase.LoadAssetAtPath<StyleSheet>(AssetDatabase.GUIDToAssetPath(guids[0]));
+                if (sheet != null)
+                    root.styleSheets.Add(sheet);
+            }
         }
 
         private void AddSeverityFilterButton(VisualElement parent, string label, MobileShaderHazardSeverity sev)
@@ -147,8 +368,7 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
                 name = $"btn-filter-{sev}",
                 text = label
             };
-            btn.style.height = 22f;
-            btn.style.marginLeft = 2f;
+            btn.AddToClassList("filter-btn");
             parent.Add(btn);
         }
 
@@ -213,55 +433,38 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
 
         public void RefreshUiToolkitView()
         {
-            if (_heatmapContainer == null || _resultsListScroll == null)
+            if (_heatmapContainer == null)
                 return;
 
             _heatmapContainer.Clear();
-            _resultsListScroll.Clear();
-
             ShaderGuardHeatmapSummary heatmap = MobileShaderGuardMcpBridge.ComputeHeatmapSummary(_results);
-            _heatmapContainer.Add(BuildHeatmapVisualElement(heatmap));
+            _heatmapContainer.Add(BuildHeatmapVisualElement(heatmap, out _severityChart));
 
-            List<ShaderSourceAuditResult> filtered = GetFilteredResults();
-            for (int i = 0; i < filtered.Count; i++)
+            _filteredCache.Clear();
+            _filteredCache.AddRange(GetFilteredResults());
+            if (_resultsTable != null)
             {
-                _resultsListScroll.Add(BuildShaderAuditCard(filtered[i]));
+                _resultsTable.itemsSource = _filteredCache;
+                _resultsTable.Rebuild();
             }
         }
 
-        public static VisualElement BuildHeatmapVisualElement(ShaderGuardHeatmapSummary h)
+        public static VisualElement BuildHeatmapVisualElement(ShaderGuardHeatmapSummary h, out ShaderSeverityChartElement chart)
         {
             var box = new VisualElement { name = "heatmap-summary-card" };
-            box.style.paddingTop = 8f;
-            box.style.paddingBottom = 8f;
-            box.style.paddingLeft = 10f;
-            box.style.paddingRight = 10f;
-            box.style.backgroundColor = new Color(0.16f, 0.16f, 0.18f, 1f);
+            box.AddToClassList("summary-card");
 
             var statsLabel = new Label(
                 $"Severity Heatmap — Audited: {h.totalShaders} | Critical: {h.criticalCount} | Warning: {h.warningCount} | " +
-                $"Advisory: {h.advisoryCount} | Good: {h.goodCount} | Avg Readiness: {h.averageReadinessScore:F1}/100 | Avg FP16: {(h.averageFp16Ratio * 100f):F0}%")
+                $"Advisory: {h.advisoryCount} | Good: {h.goodCount} | Avg Readiness: {h.averageReadinessScore:F1}/100 | Avg Frag FP16: {(h.averageFp16Ratio * 100f):F0}%")
             {
                 name = "heatmap-stats-label"
             };
-            statsLabel.style.marginBottom = 6f;
             box.Add(statsLabel);
 
-            // Stacked horizontal severity distribution heatmap bar
-            var barTrack = new VisualElement { name = "heatmap-distribution-bar" };
-            barTrack.style.flexDirection = FlexDirection.Row;
-            barTrack.style.height = 14f;
-            barTrack.style.marginBottom = 6f;
-            barTrack.style.backgroundColor = new Color(0.1f, 0.1f, 0.1f, 1f);
-
-            if (h.totalShaders > 0)
-            {
-                AddHeatmapSegment(barTrack, "segment-critical", h.criticalRatio, GetSeverityColor(MobileShaderHazardSeverity.Critical));
-                AddHeatmapSegment(barTrack, "segment-warning", h.warningRatio, GetSeverityColor(MobileShaderHazardSeverity.Warning));
-                AddHeatmapSegment(barTrack, "segment-advisory", h.advisoryRatio, GetSeverityColor(MobileShaderHazardSeverity.Advisory));
-                AddHeatmapSegment(barTrack, "segment-good", h.goodRatio, GetSeverityColor(MobileShaderHazardSeverity.Good));
-            }
-            box.Add(barTrack);
+            chart = new ShaderSeverityChartElement();
+            chart.SetSummary(h);
+            box.Add(chart);
 
             var readinessBar = new ProgressBar
             {
@@ -269,92 +472,11 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
                 lowValue = 0f,
                 highValue = 100f,
                 value = h.averageReadinessScore,
-                title = $"Project Mobile TBDR Readiness: {h.averageReadinessScore:F1} / 100 (Clip/Discard: {h.totalClipDiscardCount} | In-Loop Tex: {h.totalInLoopTexSampleCount} | CBUFFER Mismatches: {h.mismatchedCBufferCount})"
+                title = $"Project Mobile TBDR Readiness: {h.averageReadinessScore:F1} / 100 (Clip/Discard: {h.totalClipDiscardCount} | In-Loop Tex: {h.totalInLoopTexSampleCount} | CBUFFER Hazards: {h.mismatchedCBufferCount})"
             };
             box.Add(readinessBar);
 
             return box;
-        }
-
-        private static void AddHeatmapSegment(VisualElement track, string name, float ratio, Color color)
-        {
-            if (ratio <= 0f) return;
-            var seg = new VisualElement { name = name };
-            seg.style.flexGrow = ratio;
-            seg.style.height = 14f;
-            seg.style.backgroundColor = color;
-            track.Add(seg);
-        }
-
-        private static VisualElement BuildShaderAuditCard(ShaderSourceAuditResult r)
-        {
-            var card = new VisualElement { name = $"shader-card-{r.shaderName}" };
-            card.style.marginBottom = 6f;
-            card.style.paddingTop = 6f;
-            card.style.paddingBottom = 6f;
-            card.style.paddingLeft = 8f;
-            card.style.paddingRight = 8f;
-            card.style.borderLeftWidth = 4f;
-            card.style.borderLeftColor = GetSeverityColor(r.severity);
-            card.style.backgroundColor = new Color(0.2f, 0.2f, 0.22f, 1f);
-
-            var headerRow = new VisualElement();
-            headerRow.style.flexDirection = FlexDirection.Row;
-            headerRow.style.justifyContent = Justify.SpaceBetween;
-            headerRow.style.alignItems = Align.Center;
-
-            var title = new Label($"[{r.severity}] {r.shaderName} — Readiness Score: {r.mobileReadinessScore}/100")
-            {
-                name = "card-title"
-            };
-            headerRow.Add(title);
-
-            var pingBtn = new Button(() =>
-            {
-                var obj = AssetDatabase.LoadMainAssetAtPath(r.assetPath);
-                if (obj != null) EditorGUIUtility.PingObject(obj);
-            })
-            {
-                text = "Ping"
-            };
-            pingBtn.style.width = 56f;
-            headerRow.Add(pingBtn);
-            card.Add(headerRow);
-
-            string cbufferStatus = r.hasMismatchedSrpBatcherCBuffer
-                ? "MISMATCH ACROSS PASSES"
-                : r.hasSrpBatcherCBuffer.ToString();
-
-            var metaLabel = new Label(
-                $"Path: {r.assetPath} | FP16: {(r.fp16Ratio * 100f):F0}% ({r.fp16DeclarationsCount} half vs {r.fp32DeclarationsCount} float) | " +
-                $"Tex: {r.textureSampleCount} (In-Loop: {r.textureSampleInLoopCount}) | clip/discard: {r.alphaTestDiscardCount} | " +
-                $"SV_Depth: {r.hasSvDepthOutput} | Variant Risk: ~{r.estimatedKeywordBurstRiskScore}x | SRP CBuffer: {cbufferStatus}");
-            metaLabel.style.fontSize = 11f;
-            metaLabel.style.marginBottom = 4f;
-            card.Add(metaLabel);
-
-            var fp16Bar = new ProgressBar
-            {
-                name = "fp16-ratio-bar",
-                lowValue = 0f,
-                highValue = 100f,
-                value = r.fp16Ratio * 100f,
-                title = $"FP16 Register Ratio: {(r.fp16Ratio * 100f):F0}% | Mobile Readiness: {r.mobileReadinessScore}/100"
-            };
-            fp16Bar.style.marginBottom = 4f;
-            card.Add(fp16Bar);
-
-            if (r.diagnostics != null)
-            {
-                for (int d = 0; d < r.diagnostics.Count; d++)
-                {
-                    var diagLabel = new Label("• " + r.diagnostics[d]);
-                    diagLabel.style.whiteSpace = WhiteSpace.Normal;
-                    card.Add(diagLabel);
-                }
-            }
-
-            return card;
         }
 
         public static Color GetSeverityColor(MobileShaderHazardSeverity severity)
@@ -374,70 +496,15 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
 
         private void OnGUI()
         {
-            // When UI Toolkit (CreateGUI) has populated rootVisualElement, skip legacy IMGUI rendering to prevent overlap
             if (rootVisualElement != null && rootVisualElement.childCount > 0)
                 return;
 
             EditorGUILayout.Space(6f);
             EditorGUILayout.LabelField("Mobile Shader Guard — Static HLSL Analyzer & Variant Stripper", EditorStyles.boldLabel);
-            EditorGUILayout.HelpBox(
-                "Scans project .shader, .hlsl, and .cginc files for Mobile TBDR GPU anti-patterns: FP32 vs FP16 register pressure, clip/discard/SV_Depth Early-Z/HSR breaks, in-loop texture fetches, SRP Batcher cross-pass CBUFFER mismatches, and multi_compile variant explosion.",
-                MessageType.Info);
-
-            EditorGUILayout.BeginHorizontal();
-            if (GUILayout.Button("Scan All Project Shaders & HLSL", GUILayout.Height(28f)))
-            {
-                ScanProjectShaders();
-            }
-
-            if (GUILayout.Button("Create / Select Strip Profile Asset", GUILayout.Height(28f)))
-            {
-                EnsureOrSelectStripProfile();
-            }
-
-            if (GUILayout.Button("Export Markdown / CSV / MCP JSON Report", GUILayout.Height(28f)))
-            {
-                ExportReports();
-            }
-            EditorGUILayout.EndHorizontal();
-
-            EditorGUILayout.Space(6f);
-            _minFilterSeverity = (MobileShaderHazardSeverity)EditorGUILayout.EnumPopup("Minimum Severity Filter", _minFilterSeverity);
-
-            EditorGUILayout.Space(6f);
             _scroll = EditorGUILayout.BeginScrollView(_scroll);
-            List<ShaderSourceAuditResult> filtered = GetFilteredResults();
-            for (int i = 0; i < filtered.Count; i++)
+            foreach (var r in GetFilteredResults())
             {
-                ShaderSourceAuditResult r = filtered[i];
-
-                EditorGUILayout.BeginVertical(GUI.skin.box);
-                EditorGUILayout.BeginHorizontal();
-                EditorGUILayout.LabelField(
-                    $"[{r.severity}] {r.shaderName} — Readiness Score: {r.mobileReadinessScore}/100",
-                    EditorStyles.boldLabel);
-                if (GUILayout.Button("Ping", GUILayout.Width(56f)))
-                {
-                    var obj = AssetDatabase.LoadMainAssetAtPath(r.assetPath);
-                    if (obj != null) EditorGUIUtility.PingObject(obj);
-                }
-                EditorGUILayout.EndHorizontal();
-
-                string cbufferStatus = r.hasMismatchedSrpBatcherCBuffer
-                    ? "MISMATCH ACROSS PASSES"
-                    : r.hasSrpBatcherCBuffer.ToString();
-
-                EditorGUILayout.LabelField(
-                    $"Path: {r.assetPath} | FP16: {(r.fp16Ratio * 100f):F0}% ({r.fp16DeclarationsCount} half vs {r.fp32DeclarationsCount} float) | " +
-                    $"Tex: {r.textureSampleCount} (In-Loop: {r.textureSampleInLoopCount}) | clip/discard: {r.alphaTestDiscardCount} | " +
-                    $"SV_Depth: {r.hasSvDepthOutput} | Variant Risk: ~{r.estimatedKeywordBurstRiskScore}x | SRP CBuffer: {cbufferStatus}",
-                    EditorStyles.miniLabel);
-
-                for (int d = 0; d < r.diagnostics.Count; d++)
-                {
-                    EditorGUILayout.LabelField("• " + r.diagnostics[d], EditorStyles.wordWrappedMiniLabel);
-                }
-                EditorGUILayout.EndVertical();
+                EditorGUILayout.LabelField($"[{r.severity}] {r.shaderName} ({r.mobileReadinessScore}/100)");
             }
             EditorGUILayout.EndScrollView();
         }

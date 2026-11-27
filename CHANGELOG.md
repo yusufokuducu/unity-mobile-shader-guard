@@ -2,28 +2,22 @@
 
 All notable changes to `com.yusufokuducu.mobile-shader-guard` are documented in this file.
 
+## [2.0.0] - 2026-11-26
+
+### Added
+- **`ShaderUtil.GetShaderData` Compiler Engine (`MobileShaderCompilerAnalyzer`)**: Full `#include` and `.shadergraph` preprocessing, compiled `UnityPerMaterial` byte-size verification, unified Before/After Diff Preview (`GenerateUnifiedDiff`), and optional ARM `malioc` cycle/register-spilling runner.
+- **Stage-Aware FP16 Analysis & Conditional CBUFFER Detection**: Separates vertex `float4` position math from fragment `half` register pressure (`fragmentFp16Ratio`) and flags `#if/#ifdef` branches inside `CBUFFER_START(UnityPerMaterial)`.
+- **Dual-Channel Live MCP Server**: Unity 6 `[CliCommand]` bindings (`MobileShaderGuardPipelineCommands`) + loopback `127.0.0.1` HTTP server (`MobileShaderGuardMcpLiveServer`) with `Origin`/`Host`/Bearer guards and path-traversal protection.
+- **Virtualized UI Toolkit & Painter2D**: `MultiColumnListView` (20,000+ rows), Light/Dark `ShaderGuardTheme.uss`, `ShaderSeverityChartElement` (`Painter2D`), `-failOnCritical` CI gate, and `Samples~/MobileShaderSamples`.
+
+### Fixed
+- Fixed Unity 6 removed API error `ShaderKeyword.GetKeywordName(Shader, ShaderKeyword)` -> `activeKeywords[i].name`.
+- Prevented `AutoFixShaderSource` from converting global URP/engine keywords (`_MAIN_LIGHT_SHADOWS`, `_ADDITIONAL_LIGHTS`, `DOTS_INSTANCING_ON`, etc.) into `shader_feature_local` regardless of burst score.
+- Fixed variant permutation math to multiply `#pragma multi_compile` within each pass and sum across passes instead of multiplying across passes exponentially.
+- Stopped stripping `_RENDER_PASS_ENABLED` by default in `MobileShaderStripProfile` so TBDR Native RenderPass framebuffer fetch stays active.
+
 ## [1.2.0] - 2026-11-18
-
-### Added
-- **Modern UI Toolkit (`CreateGUI`) Visual Heatmap Dashboard**:
-  - Upgraded `MobileShaderGuardWindow` with a UI Toolkit visual tree (`VisualElement`, `ProgressBar`, color-coded stacked severity distribution heatmap bar, per-shader FP16 register ratio gauge, and interactive search + severity filter buttons) while maintaining dual-compatibility with legacy `OnGUI`.
-- **MCP (Model Context Protocol) & AI Agent JSON-RPC 2.0 Bridge (`MobileShaderGuardMcpBridge`)**:
-  - Full JSON-RPC 2.0 server dispatcher (`HandleJsonRpcRequest`) supporting `initialize`, `tools/list`, and `tools/call` for AI coding assistants (Cursor, Claude, Antigravity).
-  - Implemented `shader_guard.audit_shader_source`, `shader_guard.scan_directory`, and `shader_guard.autofix_shader_source` tools.
-  - Added automated HLSL remediation (`AutoFixShaderSource`) that unifies mismatched `CBUFFER_START(UnityPerMaterial)` blocks across passes, upgrades in-loop `SAMPLE_TEXTURE2D` calls to `SAMPLE_TEXTURE2D_LOD(..., 0)`, and converts custom `#pragma multi_compile` directives to `#pragma shader_feature_local`.
-  - Added `MobileShaderGuardCli.RunMcpAuditJson()` batchmode entrypoint exporting `Logs/MobileShaderGuardMcpReport.json`.
-- **GitHub Actions CI & OpenUPM Metadata**:
-  - Added `.github/workflows/ci.yml` running the standalone `.NET 8` NUnit test suite on every push and pull request.
-  - Added OpenUPM-compliant metadata (`documentationUrl`, `changelogUrl`, `licensesUrl`) to `package.json`.
-
-## [1.1.0] - 2026-11-18
-
-### Added
-- Single-pass lexical comment & string-literal sanitizer (`SanitizeCommentsAndStrings`) that preserves URLs inside ShaderLab property descriptions.
-- Preprocessor dead-branch stripper (`StripDisabledPreprocessorBlocks`) for `#if 0` / `#if false` blocks with `#else` / `#elif` support.
-- `do { ... } while(...)` loop detection and nested loop span merging to prevent double-counting in-loop texture fetches.
+- Added UI Toolkit severity heatmaps, MCP JSON-RPC 2.0 auto-fix bridge, and GitHub Actions CI.
 
 ## [1.0.0] - 2026-11-18
-
-### Added
-- Initial release of `MobileHlslStaticAnalyzer`, `MobileShaderVariantStripper`, `MobileShaderStripProfile`, `MobileShaderGuardWindow`, and `MobileShaderGuardCli`.
+- Initial release.

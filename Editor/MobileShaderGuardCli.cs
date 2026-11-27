@@ -19,15 +19,31 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
             for (int i = 0; i < files.Length; i++)
             {
                 string ext = Path.GetExtension(files[i]);
-                if (!string.Equals(ext, ".shader", StringComparison.OrdinalIgnoreCase) &&
-                    !string.Equals(ext, ".hlsl", StringComparison.OrdinalIgnoreCase) &&
-                    !string.Equals(ext, ".cginc", StringComparison.OrdinalIgnoreCase))
-                {
+                bool isSourceShader =
+                    string.Equals(ext, ".shader", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(ext, ".hlsl", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(ext, ".cginc", StringComparison.OrdinalIgnoreCase);
+                bool isShaderGraph =
+                    string.Equals(ext, ".shadergraph", StringComparison.OrdinalIgnoreCase);
+
+                if (!isSourceShader && !isShaderGraph)
                     continue;
-                }
 
                 string normalized = files[i].Replace('\\', '/');
-                results.Add(MobileHlslStaticAnalyzer.AnalyzeShaderFile(normalized));
+                if (isShaderGraph || string.Equals(ext, ".shader", StringComparison.OrdinalIgnoreCase))
+                {
+                    Shader loadedShader = AssetDatabase.LoadAssetAtPath<Shader>(normalized);
+                    if (loadedShader != null)
+                    {
+                        results.Add(MobileShaderCompilerAnalyzer.AuditCompiledShaderAsset(loadedShader, normalized));
+                        continue;
+                    }
+                }
+
+                if (isSourceShader)
+                {
+                    results.Add(MobileHlslStaticAnalyzer.AnalyzeShaderFile(normalized));
+                }
             }
 
             results.Sort((a, b) =>
@@ -42,11 +58,14 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
 
         /// <summary>
         /// Batchmode / CI entrypoint:
-        /// unity -batchmode -quit -projectPath . -executeMethod YusufOkuducu.MobileShaderGuard.Editor.MobileShaderGuardCli.RunCiAudit
+        /// unity -batchmode -quit -projectPath . -executeMethod YusufOkuducu.MobileShaderGuard.Editor.MobileShaderGuardCli.RunCiAudit -failOnCritical
         /// </summary>
         public static void RunCiAudit()
         {
-            List<ShaderSourceAuditResult> results = ScanDirectoryShaders("Assets");
+            string[] args = Environment.GetCommandLineArgs();
+            ParseCliOptions(args, out bool failOnCritical, out string rootDir);
+
+            List<ShaderSourceAuditResult> results = ScanDirectoryShaders(rootDir);
             string logDir = Path.Combine(Directory.GetCurrentDirectory(), "Logs");
             if (!Directory.Exists(logDir))
                 Directory.CreateDirectory(logDir);
@@ -59,20 +78,60 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
             File.WriteAllText(mdPath, MobileHlslStaticAnalyzer.ExportAuditResultsToMarkdown(results), Encoding.UTF8);
             File.WriteAllText(jsonPath, MobileShaderGuardMcpBridge.ExportAuditReportToJson(results), Encoding.UTF8);
 
-            int criticalCount = 0;
+            bool passedGate = EvaluateCiQualityGate(results, out int criticalCount, out string failureReason);
+            Debug.Log($"[MobileShaderGuard CI] Audited {results.Count} shader files ({criticalCount} Critical). GatePassed={passedGate}. Reports saved to {logDir}");
+
+            if (failOnCritical && !passedGate)
+            {
+                Debug.LogError($"[MobileShaderGuard CI] Quality gate failed: {failureReason}");
+                if (Application.isBatchMode)
+                    EditorApplication.Exit(1);
+            }
+        }
+
+        public static bool EvaluateCiQualityGate(
+            IReadOnlyList<ShaderSourceAuditResult> results,
+            out int criticalCount,
+            out string failureReason)
+        {
+            criticalCount = 0;
+            failureReason = string.Empty;
+            if (results == null) return true;
+
             for (int i = 0; i < results.Count; i++)
             {
-                if (results[i].severity == MobileShaderHazardSeverity.Critical)
+                if (results[i] != null && results[i].severity == MobileShaderHazardSeverity.Critical)
                     criticalCount++;
             }
 
-            Debug.Log($"[MobileShaderGuard CI] Audited {results.Count} shader files ({criticalCount} Critical). Reports saved to {logDir}");
+            if (criticalCount > 0)
+            {
+                failureReason = $"Detected {criticalCount} Critical mobile shader hazard(s).";
+                return false;
+            }
+            return true;
         }
 
-        /// <summary>
-        /// MCP / AI Agent batchmode entrypoint outputting structured JSON diagnostics & heatmap summary:
-        /// unity -batchmode -quit -projectPath . -executeMethod YusufOkuducu.MobileShaderGuard.Editor.MobileShaderGuardCli.RunMcpAuditJson
-        /// </summary>
+        public static void ParseCliOptions(string[] args, out bool failOnCritical, out string rootDir)
+        {
+            failOnCritical = false;
+            rootDir = "Assets";
+            if (args == null) return;
+
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (string.Equals(args[i], "-failOnCritical", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(args[i], "--fail-on-critical", StringComparison.OrdinalIgnoreCase))
+                {
+                    failOnCritical = true;
+                }
+                else if (string.Equals(args[i], "-shaderRoot", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                {
+                    rootDir = MobileShaderGuardMcpBridge.SanitizeProjectRelativePath(args[++i]);
+                }
+            }
+        }
+
         public static string RunMcpAuditJson()
         {
             return RunMcpAuditJson("Assets");
@@ -80,7 +139,8 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
 
         public static string RunMcpAuditJson(string rootDirectory)
         {
-            List<ShaderSourceAuditResult> results = ScanDirectoryShaders(string.IsNullOrEmpty(rootDirectory) ? "Assets" : rootDirectory);
+            string safeDir = MobileShaderGuardMcpBridge.SanitizeProjectRelativePath(string.IsNullOrEmpty(rootDirectory) ? "Assets" : rootDirectory);
+            List<ShaderSourceAuditResult> results = ScanDirectoryShaders(safeDir);
             string json = MobileShaderGuardMcpBridge.ExportAuditReportToJson(results);
 
             string logDir = Path.Combine(Directory.GetCurrentDirectory(), "Logs");

@@ -72,7 +72,7 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
 
             for (int i = data.Count - 1; i >= 0; i--)
             {
-                ExtractActiveKeywordNames(shader, data[i].shaderKeywordSet, activeKeywordBuffer);
+                ExtractActiveKeywordNames(data[i].shaderKeywordSet, activeKeywordBuffer);
                 if (profile.ShouldStripVariant(shaderName, passName, activeKeywordBuffer, forbidden, out _))
                 {
                     data.RemoveAt(i);
@@ -120,18 +120,17 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
         }
 
         private static void ExtractActiveKeywordNames(
-            Shader shader,
             ShaderKeywordSet keywordSet,
             List<string> outNames)
         {
             outNames.Clear();
             ShaderKeyword[] activeKeywords = keywordSet.GetShaderKeywords();
+            if (activeKeywords == null)
+                return;
+
             for (int i = 0; i < activeKeywords.Length; i++)
             {
-                string kwName = ShaderKeyword.GetKeywordName(shader, activeKeywords[i]);
-                if (string.IsNullOrEmpty(kwName))
-                    kwName = activeKeywords[i].name;
-
+                string kwName = activeKeywords[i].name;
                 if (!string.IsNullOrEmpty(kwName))
                     outNames.Add(kwName);
             }

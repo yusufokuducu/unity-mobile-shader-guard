@@ -1,8 +1,8 @@
 {
   "name": "com.yusufokuducu.mobile-shader-guard",
-  "version": "1.2.0",
-  "displayName": "Mobile Shader Guard: HLSL Analyzer & Variant Stripper",
-  "description": "Static HLSL/ShaderLab analyzer for mobile GPUs (detecting FP32 vs FP16 register pressure, Early-Z/HSR clip/discard hazards, SRP Batcher CBUFFER compliance), rule-based IPreprocessShaders variant stripper, UI Toolkit severity heatmap, and MCP / AI Agent auto-fix bridge.",
+  "version": "2.0.0",
+  "displayName": "Mobile Shader Guard: HLSL Compiler Analyzer & Variant Stripper",
+  "description": "Unity ShaderUtil.GetShaderData compiler & stage-aware HLSL/ShaderGraph analyzer for mobile TBDR GPUs (Fragment FP16 register pressure, Early-Z/HSR hazards, SRP Batcher CBUFFER/#ifdef verification, optional ARM malioc cycles), safe Diff-Preview auto-fixer, IPreprocessShaders variant stripper, virtualized UI Toolkit Painter2D dashboard, and dual-channel Live MCP Server.",
   "unity": "2022.3",
   "unityRelease": "0f1",
   "documentationUrl": "https://github.com/yusufokuducu/unity-mobile-shader-guard#readme",
@@ -11,7 +11,9 @@
   "keywords": [
     "mobile",
     "shader",
+    "shadergraph",
     "hlsl",
+    "malioc",
     "variant-stripper",
     "urp",
     "tbdr",
@@ -19,6 +21,13 @@
     "mcp",
     "ui-toolkit",
     "performance"
+  ],
+  "samples": [
+    {
+      "displayName": "TBDR Optimal Mobile Shader Sample",
+      "description": "Reference mobile URP shader demonstrating stage-aware FP32 vertex + FP16 fragment registers, SRP Batcher UnityPerMaterial layout, and local fragment shader features.",
+      "path": "Samples~/MobileShaderSamples"
+    }
   ],
   "author": {
     "name": "Yusuf Okuducu",

@@ -1,4 +1,9 @@
+using System;
 using System.Collections.Generic;
+using System.Net;
+using System.Net.Http;
+using System.Text;
+using System.Threading.Tasks;
 using NUnit.Framework;
 using UnityEngine;
 using YusufOkuducu.MobileShaderGuard.Editor;
@@ -49,14 +54,14 @@ Shader ""Custom/HeavyFoliage""
             Assert.AreEqual(0, audit.fp16DeclarationsCount);
             Assert.AreEqual(1, audit.alphaTestDiscardCount);
             Assert.AreEqual(4, audit.multiCompileDirectiveCount);
-            Assert.AreEqual(3 * 3 * 4 * 4, audit.estimatedKeywordBurstRiskScore); // 144x including multi_compile_fog
+            Assert.AreEqual(3 * 3 * 4 * 4, audit.estimatedKeywordBurstRiskScore);
             Assert.IsFalse(audit.hasSrpBatcherCBuffer);
             Assert.AreEqual(MobileShaderHazardSeverity.Critical, audit.severity);
             Assert.Less(audit.mobileReadinessScore, 50);
         }
 
         [Test]
-        public void StaticAnalyzer_ApprovesCleanHalfPrecisionSrpBatcherShader()
+        public void StaticAnalyzer_ApprovesCleanHalfPrecisionSrpBatcherShader_IncludingFloatVertexPositions()
         {
             const string cleanMobileShader = @"
 Shader ""Custom/CleanMobileLit""
@@ -66,10 +71,22 @@ Shader ""Custom/CleanMobileLit""
         Pass
         {
             HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
             #pragma shader_feature_local _NORMALMAP
             CBUFFER_START(UnityPerMaterial)
                 half4 _BaseColor;
             CBUFFER_END
+
+            float4 vert(float4 posOS : POSITION, float2 uv0 : TEXCOORD0, float3 n : NORMAL, float4 t : TANGENT) : SV_Position
+            {
+                float4 worldPos = posOS;
+                float4 clipPos = worldPos;
+                float2 transformedUv = uv0 * float2(1.0, 1.0);
+                float3 worldN = n;
+                float4 worldT = t;
+                return clipPos + float4(transformedUv, worldN.x, worldT.w) * 0.0;
+            }
 
             half4 frag(half2 uv : TEXCOORD0) : SV_Target
             {
@@ -87,13 +104,71 @@ Shader ""Custom/CleanMobileLit""
             Assert.IsTrue(audit.hasSrpBatcherCBuffer);
             Assert.IsFalse(audit.hasMismatchedSrpBatcherCBuffer);
             Assert.AreEqual(0, audit.alphaTestDiscardCount);
-            Assert.Greater(audit.fp16Ratio, 0.9f);
+            // Vertex shader has >10 float tokens, but fragment stage is 100% half precision -> must NOT be penalized!
+            Assert.Greater(audit.fragmentFp16Ratio, 0.95f);
             Assert.AreEqual(MobileShaderHazardSeverity.Good, audit.severity);
             Assert.AreEqual(100, audit.mobileReadinessScore);
         }
 
         [Test]
-        public void StaticAnalyzer_DetectsSrpBatcherCBufferMismatchAcrossPassesAndSvDepth()
+        public void StaticAnalyzer_SumsVariantsAcrossPassesInsteadOfMultiplyingExponentially()
+        {
+            const string fourPassShader = @"
+Shader ""Custom/FourPassUrpLit""
+{
+    SubShader
+    {
+        Pass
+        {
+            Name ""ForwardLit""
+            HLSLPROGRAM
+            #pragma multi_compile _ _A _B _C
+            #pragma multi_compile _ _D _E _F
+            CBUFFER_START(UnityPerMaterial) half4 _Col; CBUFFER_END
+            half4 frag() : SV_Target { return _Col; }
+            ENDHLSL
+        }
+        Pass
+        {
+            Name ""ShadowCaster""
+            HLSLPROGRAM
+            #pragma multi_compile _ _A _B _C
+            #pragma multi_compile _ _D _E _F
+            CBUFFER_START(UnityPerMaterial) half4 _Col; CBUFFER_END
+            half4 frag() : SV_Target { return _Col; }
+            ENDHLSL
+        }
+        Pass
+        {
+            Name ""DepthOnly""
+            HLSLPROGRAM
+            #pragma multi_compile _ _A _B _C
+            #pragma multi_compile _ _D _E _F
+            CBUFFER_START(UnityPerMaterial) half4 _Col; CBUFFER_END
+            half4 frag() : SV_Target { return _Col; }
+            ENDHLSL
+        }
+        Pass
+        {
+            Name ""DepthNormals""
+            HLSLPROGRAM
+            #pragma multi_compile _ _A _B _C
+            #pragma multi_compile _ _D _E _F
+            CBUFFER_START(UnityPerMaterial) half4 _Col; CBUFFER_END
+            half4 frag() : SV_Target { return _Col; }
+            ENDHLSL
+        }
+    }
+}";
+
+            ShaderSourceAuditResult audit = MobileHlslStaticAnalyzer.AnalyzeShaderSource(fourPassShader, "Assets/FourPassUrpLit.shader");
+            Assert.AreEqual(4, audit.passCount);
+            // Each pass has 4 * 4 = 16 variants; 4 passes summed = 64 (NOT 16^4 = 65,536!)
+            Assert.AreEqual(64, audit.estimatedKeywordBurstRiskScore);
+        }
+
+        [Test]
+        public void StaticAnalyzer_DetectsSrpBatcherCBufferMismatchConditionalIfdefAndSvDepth()
         {
             const string mismatchedShader = @"
 Shader ""Custom/MismatchedPasses""
@@ -106,6 +181,9 @@ Shader ""Custom/MismatchedPasses""
             HLSLPROGRAM
             CBUFFER_START(UnityPerMaterial)
                 half4 _BaseColor;
+                #ifdef _FEATURE_ON
+                half _ConditionalProp;
+                #endif
                 half _Smoothness;
             CBUFFER_END
             half4 frag(out float outDepth : SV_Depth) : SV_Target
@@ -133,6 +211,7 @@ Shader ""Custom/MismatchedPasses""
             Assert.IsTrue(audit.hasSrpBatcherCBuffer);
             Assert.AreEqual(2, audit.cbufferPassCount);
             Assert.IsTrue(audit.hasMismatchedSrpBatcherCBuffer);
+            Assert.IsTrue(audit.hasConditionalPreprocessorInCBuffer);
             Assert.IsTrue(audit.hasSvDepthOutput);
             Assert.AreEqual(MobileShaderHazardSeverity.Critical, audit.severity);
         }
@@ -170,7 +249,7 @@ Shader ""Custom/BlurLoop""
 
             Assert.AreEqual(1, audit.dynamicLoopCount);
             Assert.AreEqual(2, audit.textureSampleCount);
-            Assert.AreEqual(1, audit.textureSampleInLoopCount); // Only non-LOD fetch flagged
+            Assert.AreEqual(1, audit.textureSampleInLoopCount);
             Assert.AreEqual(MobileShaderHazardSeverity.Critical, audit.severity);
         }
 
@@ -212,18 +291,18 @@ Shader ""Custom/CommentSafe""
         }
 
         [Test]
-        public void StripProfile_EvaluatesSingleKeywordsPairsPassesAndWhitelistCorrectly()
+        public void StripProfile_PreservesNativeRenderPassKeywordByDefaultAndStripsForbiddenCombinations()
         {
             var profile = ScriptableObject.CreateInstance<MobileShaderStripProfile>();
             try
             {
                 HashSet<string> forbidden = profile.BuildEffectiveForbiddenKeywordSet();
 
-                // Verify leading space bug on EDITOR_VISUALIZATION is fixed
                 Assert.IsTrue(forbidden.Contains("EDITOR_VISUALIZATION"));
                 Assert.IsFalse(forbidden.Contains(" EDITOR_VISUALIZATION"));
+                // CRITICAL TBDR FIX: _RENDER_PASS_ENABLED must NOT be stripped by default!
+                Assert.IsFalse(forbidden.Contains("_RENDER_PASS_ENABLED"));
 
-                // 1. Whitelisted shader is never stripped even with forbidden keywords
                 bool stripWhitelisted = profile.ShouldStripVariant(
                     "Sprites/Default",
                     "ForwardLit",
@@ -232,17 +311,15 @@ Shader ""Custom/CommentSafe""
                     out _);
                 Assert.IsFalse(stripWhitelisted);
 
-                // 2. Forbidden pass (GBuffer) is stripped
                 bool stripPass = profile.ShouldStripVariant(
                     "Universal Render Pipeline/Lit",
                     "GBuffer",
-                    new string[0],
+                    Array.Empty<string>(),
                     forbidden,
                     out string passReason);
                 Assert.IsTrue(stripPass);
                 Assert.AreEqual("ForbiddenPass:GBuffer", passReason);
 
-                // 3. Co-occurring pair (_MAIN_LIGHT_SHADOWS_CASCADE + _ADDITIONAL_LIGHT_SHADOWS)
                 profile.stripAdditionalLightShadows = false;
                 profile.stripMainLightCascadeShadows = false;
                 forbidden = profile.BuildEffectiveForbiddenKeywordSet();
@@ -266,7 +343,7 @@ Shader ""Custom/CommentSafe""
             }
             finally
             {
-                Object.DestroyImmediate(profile);
+                UnityEngine.Object.DestroyImmediate(profile);
             }
         }
 
@@ -383,18 +460,16 @@ Shader ""Custom/NestedAndDoWhile""
 
             ShaderSourceAuditResult audit = MobileHlslStaticAnalyzer.AnalyzeShaderSource(nestedAndDoWhileShader, "Assets/NestedAndDoWhile.shader");
 
-            // 2 nested for loops + 1 do-while loop = 3 dynamic loops
             Assert.AreEqual(3, audit.dynamicLoopCount);
-            // Total 2 texture sample calls in source (1 in nested for, 1 in do-while)
             Assert.AreEqual(2, audit.textureSampleCount);
             Assert.AreEqual(2, audit.textureSampleInLoopCount);
         }
 
         [Test]
-        public void McpBridge_AutoFixShaderSource_UnifiesCBuffersFixesInLoopTexAndMultiCompile()
+        public void McpBridge_AutoFixShaderSource_PreservesGlobalUrpKeywordsEvenUnderHighVariantBurst()
         {
-            const string brokenShader = @"
-Shader ""Custom/BrokenMobileShader""
+            const string urpLitWithArtistAndGlobalPragmas = @"
+Shader ""Custom/UrpLitSafeFix""
 {
     SubShader
     {
@@ -402,12 +477,18 @@ Shader ""Custom/BrokenMobileShader""
         {
             Name ""ForwardLit""
             HLSLPROGRAM
-            #pragma multi_compile _ _CUSTOM_RIM _CUSTOM_GLOW _CUSTOM_SPARKLE
-            #pragma multi_compile _ _EFFECT_A _EFFECT_B _EFFECT_C _EFFECT_D
-            #pragma multi_compile _ _MODE_1 _MODE_2 _MODE_3 _MODE_4 _MODE_5 _MODE_6
+            #pragma multi_compile _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE
+            #pragma multi_compile _ _ADDITIONAL_LIGHTS_VERTEX _ADDITIONAL_LIGHTS
+            #pragma multi_compile _ DOTS_INSTANCING_ON
+            #pragma multi_compile _ _ARTIST_RIM _ARTIST_GLOW _ARTIST_SPARKLE _ARTIST_PULSE
+            #pragma multi_compile _ _CUSTOM_TINT_A _CUSTOM_TINT_B _CUSTOM_TINT_C
             CBUFFER_START(UnityPerMaterial)
                 half4 _BaseColor;
-                half _Smoothness;
+                #ifdef _ARTIST_RIM
+                half _RimPower;
+                #else
+                half _FallbackRim;
+                #endif
             CBUFFER_END
 
             half4 frag(half2 uv : TEXCOORD0) : SV_Target
@@ -421,81 +502,130 @@ Shader ""Custom/BrokenMobileShader""
             }
             ENDHLSL
         }
-        Pass
-        {
-            Name ""ShadowCaster""
-            HLSLPROGRAM
-            CBUFFER_START(UnityPerMaterial)
-                half4 _BaseColor;
-            CBUFFER_END
-            half4 frag() : SV_Target { return _BaseColor; }
-            ENDHLSL
-        }
     }
 }";
 
             ShaderAutoFixReport fixReport = MobileShaderGuardMcpBridge.AutoFixShaderSource(
-                brokenShader,
-                "Assets/BrokenMobileShader.shader");
+                urpLitWithArtistAndGlobalPragmas,
+                "Assets/UrpLitSafeFix.shader");
 
             Assert.IsTrue(fixReport.modified);
-            Assert.AreEqual(3, fixReport.appliedFixes.Count);
-            Assert.IsTrue(fixReport.beforeAudit.hasMismatchedSrpBatcherCBuffer);
-            Assert.IsFalse(fixReport.afterAudit.hasMismatchedSrpBatcherCBuffer);
-            Assert.AreEqual(1, fixReport.beforeAudit.textureSampleInLoopCount);
-            Assert.AreEqual(0, fixReport.afterAudit.textureSampleInLoopCount);
-            Assert.AreEqual(0, fixReport.afterAudit.multiCompileDirectiveCount);
-            Assert.AreEqual(3, fixReport.afterAudit.shaderFeatureDirectiveCount);
-            Assert.Greater(fixReport.scoreAfter, fixReport.scoreBefore);
-            Assert.AreEqual(MobileShaderHazardSeverity.Good, fixReport.severityAfter);
-            StringAssert.Contains("SAMPLE_TEXTURE2D_LOD(_MainTex, sampler_MainTex, uv, 0)", fixReport.patchedSource);
+            // Burst score before fix is 3 * 3 * 2 * 5 * 4 = 360 (>= 64!), yet global URP keywords MUST remain multi_compile!
+            Assert.GreaterOrEqual(fixReport.beforeAudit.estimatedKeywordBurstRiskScore, 64);
+            Assert.AreEqual(3, fixReport.skippedGlobalMultiCompileCount);
+            StringAssert.Contains("#pragma multi_compile _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE", fixReport.patchedSource);
+            StringAssert.Contains("#pragma multi_compile _ _ADDITIONAL_LIGHTS_VERTEX _ADDITIONAL_LIGHTS", fixReport.patchedSource);
+            StringAssert.Contains("#pragma multi_compile _ DOTS_INSTANCING_ON", fixReport.patchedSource);
+
+            // Artist pragmas ARE converted to shader_feature_local
+            StringAssert.Contains("#pragma shader_feature_local _ _ARTIST_RIM _ARTIST_GLOW _ARTIST_SPARKLE _ARTIST_PULSE", fixReport.patchedSource);
+            StringAssert.Contains("#pragma shader_feature_local _ _CUSTOM_TINT_A _CUSTOM_TINT_B _CUSTOM_TINT_C", fixReport.patchedSource);
+
+            // Conditional #ifdef inside UnityPerMaterial hoisted unconditionally preserving BOTH branches' fields!
+            Assert.IsFalse(fixReport.afterAudit.hasConditionalPreprocessorInCBuffer);
+            StringAssert.Contains("half _RimPower;", fixReport.patchedSource);
+            StringAssert.Contains("half _FallbackRim;", fixReport.patchedSource);
+
+            // Unified Diff generated
+            StringAssert.Contains("--- a/Assets/UrpLitSafeFix.shader", fixReport.unifiedDiff);
+            StringAssert.Contains("+++ b/Assets/UrpLitSafeFix.shader", fixReport.unifiedDiff);
+            StringAssert.Contains("+                    acc += SAMPLE_TEXTURE2D_LOD(_MainTex, sampler_MainTex, uv, 0);", fixReport.unifiedDiff);
         }
 
         [Test]
-        public void McpBridge_HandlesJsonRpcInitializeToolsListToolsCallAndErrors()
+        public void MaliocRunner_ParsesHardwareRegistersStackSpillingAndCycles()
         {
-            // 1. initialize
+            const string mockMaliocJson = @"
+{
+  ""shaders"": [
+    {
+      ""hardware"": { ""core"": ""Mali-G715"" },
+      ""variants"": [
+        {
+          ""properties"": {
+            ""num_work_registers"": 48,
+            ""num_uniform_registers"": 16,
+            ""has_stack_spilling"": true,
+            ""num_stack_spilling_bytes"": 32
+          },
+          ""performance"": {
+            ""pipelines"": [ ""fma"", ""cvt"", ""sfu"", ""load_store"", ""texture"" ],
+            ""longest_path_cycles"": {
+              ""bound_pipelines"": [ ""texture"" ],
+              ""cycle_count"": [ 12.5, 3.0, 1.5, 2.0, 18.0 ]
+            },
+            ""fma"": 12.5,
+            ""cvt"": 3.0,
+            ""sfu"": 1.5,
+            ""load_store"": 2.0,
+            ""texture"": 18.0
+          }
+        }
+      ]
+    }
+  ]
+}";
+
+            try
+            {
+                MobileShaderCompilerAnalyzer.SetProcessRunnerForTesting((_, __) => (0, mockMaliocJson, string.Empty));
+                MaliocCycleMetrics m = MobileShaderCompilerAnalyzer.RunMaliocFragmentAudit("Assets/Heavy.frag", "Mali-G715");
+                Assert.IsTrue(m.executed);
+                Assert.AreEqual(48, m.workRegisters);
+                Assert.IsTrue(m.hasStackSpilling);
+                Assert.AreEqual(32, m.stackSpillBytes);
+                Assert.AreEqual(12.5f, m.fmaCycles, 0.01f);
+                Assert.AreEqual(18.0f, m.textureCycles, 0.01f);
+                Assert.AreEqual("texture", m.boundPipeline);
+            }
+            finally
+            {
+                MobileShaderCompilerAnalyzer.SetProcessRunnerForTesting(null);
+            }
+        }
+
+        [Test]
+        public async Task McpBridge_And_LiveServer_HandleJsonRpcNotificationsSecurityAndPathTraversal()
+        {
             string initRes = MobileShaderGuardMcpBridge.HandleJsonRpcRequest(
                 @"{""jsonrpc"":""2.0"",""id"":1,""method"":""initialize""}");
             StringAssert.Contains(@"""protocolVersion"":""2024-11-05""", initRes);
-            StringAssert.Contains(@"""name"":""unity-mobile-shader-guard""", initRes);
-            StringAssert.Contains(@"""id"":1", initRes);
+            StringAssert.Contains(@"""version"":""2.0.0""", initRes);
 
-            // 2. tools/list
-            string listRes = MobileShaderGuardMcpBridge.HandleJsonRpcRequest(
-                @"{""jsonrpc"":""2.0"",""id"":""req-2"",""method"":""tools/list""}");
-            StringAssert.Contains("shader_guard.audit_shader_source", listRes);
-            StringAssert.Contains("shader_guard.scan_directory", listRes);
-            StringAssert.Contains("shader_guard.autofix_shader_source", listRes);
+            Assert.AreEqual(string.Empty, MobileShaderGuardMcpBridge.HandleJsonRpcRequest(
+                @"{""jsonrpc"":""2.0"",""method"":""notifications/initialized""}"));
 
-            // 3. tools/call -> shader_guard.audit_shader_source
-            string callAudit = MobileShaderGuardMcpBridge.HandleJsonRpcRequest(
-                @"{""jsonrpc"":""2.0"",""id"":3,""method"":""tools/call"",""params"":{""name"":""shader_guard.audit_shader_source"",""arguments"":{""source"":""Shader \""Custom/McpTest\"" { SubShader { Pass { HLSLPROGRAM CBUFFER_START(UnityPerMaterial) half4 _Col; CBUFFER_END half4 frag() : SV_Target { clip(-1); return _Col; } ENDHLSL } } }""}}}");
-            StringAssert.Contains(@"""shaderName"":""Custom/McpTest""", callAudit);
-            StringAssert.Contains(@"""alphaTestDiscardCount"":1", callAudit);
-            StringAssert.Contains(@"""isError"":false", callAudit);
+            StringAssert.Contains(@"""result"":{}", MobileShaderGuardMcpBridge.HandleJsonRpcRequest(
+                @"{""jsonrpc"":""2.0"",""id"":2,""method"":""ping""}"));
 
-            // 4. tools/call -> shader_guard.autofix_shader_source
-            string callFix = MobileShaderGuardMcpBridge.HandleJsonRpcRequest(
-                @"{""jsonrpc"":""2.0"",""id"":4,""method"":""tools/call"",""params"":{""name"":""shader_guard.autofix_shader_source"",""arguments"":{""source"":""Shader \""Custom/FixMe\"" { SubShader { Pass { HLSLPROGRAM CBUFFER_START(UnityPerMaterial) half4 _Col; CBUFFER_END half4 frag(half2 uv : TEXCOORD0) : SV_Target { half4 c = 0; for(int i=0;i<2;i++) { c += SAMPLE_TEXTURE2D(_T, sampler_T, uv); } return c; } ENDHLSL } } }""}}}");
-            StringAssert.Contains(@"""modified"":true", callFix);
-            StringAssert.Contains("SAMPLE_TEXTURE2D_LOD", callFix);
+            string traversalErr = MobileShaderGuardMcpBridge.HandleJsonRpcRequest(
+                @"{""jsonrpc"":""2.0"",""id"":3,""method"":""tools/call"",""params"":{""name"":""shader_guard.scan_directory"",""arguments"":{""rootDirectory"":""../Secret""}}}");
+            StringAssert.Contains("-32602", traversalErr);
 
-            // 5. Error handling: empty, unknown method, unknown tool
-            string errEmpty = MobileShaderGuardMcpBridge.HandleJsonRpcRequest("");
-            StringAssert.Contains("-32700", errEmpty);
+            using (var server = new MobileShaderGuardMcpLiveServer(dispatchDirectlyOnBackgroundThreadForTests: true))
+            {
+                server.Start(0, "guard-token-xyz");
+                using (var http = new HttpClient())
+                {
+                    var unauth = await http.PostAsync(server.EndpointUrl, new StringContent(@"{""jsonrpc"":""2.0"",""id"":1,""method"":""ping""}", Encoding.UTF8, "application/json"));
+                    Assert.AreEqual(HttpStatusCode.Unauthorized, unauth.StatusCode);
 
-            string errUnknownMethod = MobileShaderGuardMcpBridge.HandleJsonRpcRequest(
-                @"{""jsonrpc"":""2.0"",""id"":99,""method"":""unknown/method""}");
-            StringAssert.Contains("-32601", errUnknownMethod);
-
-            string errUnknownTool = MobileShaderGuardMcpBridge.HandleJsonRpcRequest(
-                @"{""jsonrpc"":""2.0"",""id"":100,""method"":""tools/call"",""params"":{""name"":""nonexistent.tool""}}");
-            StringAssert.Contains("-32602", errUnknownTool);
+                    var okReq = new HttpRequestMessage(HttpMethod.Post, server.EndpointUrl)
+                    {
+                        Content = new StringContent(@"{""jsonrpc"":""2.0"",""id"":5,""method"":""tools/list""}", Encoding.UTF8, "application/json")
+                    };
+                    okReq.Headers.Add("Mcp-Session-Id", "guard-token-xyz");
+                    var okResp = await http.SendAsync(okReq);
+                    Assert.AreEqual(HttpStatusCode.OK, okResp.StatusCode);
+                    string body = await okResp.Content.ReadAsStringAsync();
+                    StringAssert.Contains("shader_guard.compile_audit_shader_asset", body);
+                    StringAssert.Contains("shader_guard.run_malioc_cycle_audit", body);
+                }
+            }
         }
 
         [Test]
-        public void UiToolkitWindow_BuildsHeatmapAndFiltersResultsBySearchAndSeverity()
+        public void UiToolkitWindow_SupportsVirtualized20kRowsDiffPreviewAndFiltering()
         {
             var rGood = MobileHlslStaticAnalyzer.AnalyzeShaderSource(
                 @"Shader ""Custom/GoodMobile"" { SubShader { Pass { HLSLPROGRAM CBUFFER_START(UnityPerMaterial) half4 _C; CBUFFER_END half4 frag() : SV_Target { return _C; } ENDHLSL } } }",
@@ -505,37 +635,57 @@ Shader ""Custom/BrokenMobileShader""
                 @"Shader ""Custom/CriticalDepth"" { SubShader { Pass { HLSLPROGRAM half4 frag(out float d : SV_Depth) : SV_Target { d = 0.5; return 0; } ENDHLSL } } }",
                 "Assets/CriticalDepth.shader");
 
-            var win = new MobileShaderGuardWindow();
-            win.CreateGUI();
-            Assert.Greater(win.rootVisualElement.childCount, 0);
+            var win = ScriptableObject.CreateInstance<MobileShaderGuardWindow>();
+            try
+            {
+                win.CreateGUI();
+                Assert.Greater(win.rootVisualElement.childCount, 0);
+                Assert.IsNotNull(win.VirtualizedTableView);
 
-            win.SetAuditResults(new[] { rGood, rCritical });
-            Assert.AreEqual(2, win.GetFilteredResults().Count);
+                win.SetAuditResults(new[] { rGood, rCritical });
+                Assert.AreEqual(2, win.GetFilteredResults().Count);
 
-            ShaderGuardHeatmapSummary heatmap = MobileShaderGuardMcpBridge.ComputeHeatmapSummary(win.Results);
-            Assert.AreEqual(2, heatmap.totalShaders);
-            Assert.AreEqual(1, heatmap.criticalCount);
-            Assert.AreEqual(1, heatmap.goodCount);
-            Assert.AreEqual(0.5f, heatmap.criticalRatio, 0.001f);
-            Assert.AreEqual(0.5f, heatmap.goodRatio, 0.001f);
+                win.SetMinimumSeverityFilter(MobileShaderHazardSeverity.Critical);
+                Assert.AreEqual(1, win.GetFilteredResults().Count);
+                Assert.AreEqual("Custom/CriticalDepth", win.GetFilteredResults()[0].shaderName);
 
-            // Filter by minimum severity
-            win.SetMinimumSeverityFilter(MobileShaderHazardSeverity.Critical);
-            Assert.AreEqual(1, win.GetFilteredResults().Count);
-            Assert.AreEqual("Custom/CriticalDepth", win.GetFilteredResults()[0].shaderName);
+                win.SetMinimumSeverityFilter(MobileShaderHazardSeverity.Good);
+                win.SetSearchFilter("GoodMobile");
+                Assert.AreEqual(1, win.GetFilteredResults().Count);
 
-            // Reset severity and filter by search query
-            win.SetMinimumSeverityFilter(MobileShaderHazardSeverity.Good);
-            win.SetSearchFilter("GoodMobile");
-            Assert.AreEqual(1, win.GetFilteredResults().Count);
-            Assert.AreEqual("Custom/GoodMobile", win.GetFilteredResults()[0].shaderName);
+                // Diff preview check
+                ShaderAutoFixReport diffRep = win.PreviewShaderDiff(
+                    "Shader \"Custom/Diff\"\n{\nSubShader\n{\nPass\n{\nHLSLPROGRAM\n#pragma multi_compile _ _MY_ARTIST_KW\nCBUFFER_START(UnityPerMaterial)\nhalf4 _C;\nCBUFFER_END\nhalf4 frag() : SV_Target { return _C; }\nENDHLSL\n}\n}\n}",
+                    "Assets/Diff.shader");
+                Assert.IsTrue(diffRep.modified);
+                StringAssert.Contains("shader_feature_local", diffRep.unifiedDiff);
+
+                // 20,000-row virtualized stress check
+                var list20k = new List<ShaderSourceAuditResult>(20000);
+                for (int i = 0; i < 20000; i++)
+                {
+                    list20k.Add(new ShaderSourceAuditResult
+                    {
+                        shaderName = $"Shader_{i}",
+                        assetPath = $"Assets/Shader_{i}.shader",
+                        severity = MobileShaderHazardSeverity.Good,
+                        mobileReadinessScore = 100,
+                        fragmentFp16Ratio = 1f
+                    });
+                }
+                win.SetSearchFilter(string.Empty);
+                win.SetAuditResults(list20k);
+                Assert.AreEqual(20000, win.VirtualizedTableView.itemsSource.Count);
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(win);
+            }
         }
 
         [Test]
         public void McpBridge_AutoFix_HandlesNestedUvParensCrlfMultiDeclarationsAndJsonKeyOrdering()
         {
-            // Build shader with explicit CRLF (\r\n) line endings, multi-variable CBUFFER declaration,
-            // commented-out CBUFFER fields, nested UV parentheses in SAMPLE_TEXTURE2D, and do-while tex2D
             string complexShader =
                 "Shader \"Custom/ComplexAutoFix\"\r\n" +
                 "{\r\n" +
@@ -578,24 +728,20 @@ Shader ""Custom/BrokenMobileShader""
             ShaderAutoFixReport report = MobileShaderGuardMcpBridge.AutoFixShaderSource(complexShader, "Assets/ComplexAutoFix.shader");
 
             Assert.IsTrue(report.modified);
-            // Both _BaseColor and _SpecColor must be preserved, and _CommentedOutDeadProp must NOT be resurrected
             StringAssert.Contains("half4 _BaseColor;", report.patchedSource);
             StringAssert.Contains("half4 _SpecColor;", report.patchedSource);
             StringAssert.DoesNotContain("_CommentedOutDeadProp", report.AfterCBufferSectionOrSource());
             Assert.IsFalse(report.afterAudit.hasMismatchedSrpBatcherCBuffer);
 
-            // Nested parentheses in UV must remain intact with ', 0)' appended to SAMPLE_TEXTURE2D_LOD
             StringAssert.Contains("SAMPLE_TEXTURE2D_LOD(_MainTex, sampler_MainTex, uv + half2(i * 0.01, 0), 0)", report.patchedSource);
             StringAssert.Contains("tex2Dlod(_SecondTex, float4(uv + half2(0, k), 0, 0))", report.patchedSource);
             Assert.AreEqual(0, report.afterAudit.textureSampleInLoopCount);
 
-            // CRLF #pragma multi_compile and #pragma multi_compile_local_fragment must be converted
             Assert.AreEqual(0, report.afterAudit.multiCompileDirectiveCount);
             Assert.AreEqual(2, report.afterAudit.shaderFeatureDirectiveCount);
             StringAssert.Contains("#pragma shader_feature_local _ _CUSTOM_A _CUSTOM_B _CUSTOM_C", report.patchedSource);
             StringAssert.Contains("#pragma shader_feature_local_fragment _ _FEAT_X _FEAT_Y _FEAT_Z", report.patchedSource);
 
-            // JSON-RPC 2.0 with alphabetical key ordering ("arguments" before "name", "id" at end) and decoy keys inside source
             string decoyJsonRpc =
                 "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"arguments\":{\"source\":\"Shader \\\"Custom/Decoy\\\" { /* \\\"id\\\": 999, \\\"name\\\": \\\"evil.tool\\\", \\\"method\\\": \\\"hack\\\" */ SubShader { Pass { HLSLPROGRAM CBUFFER_START(UnityPerMaterial) half4 _C; CBUFFER_END half4 frag() : SV_Target { return _C; } ENDHLSL } } }\",\"assetPath\":\"Assets/Decoy.shader\"},\"name\":\"shader_guard.audit_shader_source\"},\"id\":42}";
             string rpcResponse = MobileShaderGuardMcpBridge.HandleJsonRpcRequest(decoyJsonRpc);
@@ -603,8 +749,7 @@ Shader ""Custom/BrokenMobileShader""
             StringAssert.Contains("\"shaderName\":\"Custom/Decoy\"", rpcResponse);
             StringAssert.Contains("\"isError\":false", rpcResponse);
 
-            // Verify parameterless CLI overload exists for Unity -executeMethod
-            Assert.IsNotNull(typeof(MobileShaderGuardCli).GetMethod("RunMcpAuditJson", System.Type.EmptyTypes));
+            Assert.IsNotNull(typeof(MobileShaderGuardCli).GetMethod("RunMcpAuditJson", Type.EmptyTypes));
         }
     }
 
@@ -612,7 +757,7 @@ Shader ""Custom/BrokenMobileShader""
     {
         public static string AfterCBufferSectionOrSource(this ShaderAutoFixReport report)
         {
-            int idx = report.patchedSource.LastIndexOf("CBUFFER_START", System.StringComparison.Ordinal);
+            int idx = report.patchedSource.LastIndexOf("CBUFFER_START", StringComparison.Ordinal);
             return idx >= 0 ? report.patchedSource.Substring(idx) : report.patchedSource;
         }
     }

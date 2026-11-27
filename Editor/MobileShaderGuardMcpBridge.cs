@@ -1,8 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
+using UnityEditor;
+using UnityEngine;
 
 namespace YusufOkuducu.MobileShaderGuard.Editor
 {
@@ -34,29 +37,64 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
         public int scoreAfter;
         public MobileShaderHazardSeverity severityBefore;
         public MobileShaderHazardSeverity severityAfter;
+        public int skippedGlobalMultiCompileCount;
         public string patchedSource;
+        public string unifiedDiff;
         public List<string> appliedFixes = new List<string>();
         public ShaderSourceAuditResult beforeAudit;
         public ShaderSourceAuditResult afterAudit;
     }
 
     /// <summary>
-    /// Model Context Protocol (MCP) & AI Agent JSON-RPC 2.0 Bridge for Mobile Shader Guard.
-    /// Allows AI coding assistants (Cursor, Claude, Antigravity, Unity MCP servers) and CI pipelines
-    /// to query structured JSON diagnostics, severity heatmaps, and invoke automated HLSL shader fixes.
+    /// Model Context Protocol (MCP) & AI Agent JSON-RPC 2.0 Bridge for Mobile Shader Guard (v2.0).
+    /// Protects global engine/URP keywords from destructive local conversion, generates Before/After unified diffs,
+    /// and exposes ShaderUtil.GetShaderData compiler + ARM malioc cycle tools.
     /// </summary>
     public static class MobileShaderGuardMcpBridge
     {
         public const string ServerName = "unity-mobile-shader-guard";
-        public const string PackageVersion = "1.2.0";
+        public const string PackageVersion = "2.0.0";
         public const string McpProtocolVersion = "2024-11-05";
+        public const string LatestReportResourceUri = "mcp://unity-mobile-shader-guard/latest-report";
+
+        // Global Unity / URP / BRG systemic keywords enabled via Shader.EnableKeyword / CommandBuffer.
+        // NEVER convert these to shader_feature_local regardless of permutation count!
+        private static readonly string[] ProtectedGlobalEngineKeywordPrefixes =
+        {
+            "_MAIN_LIGHT_SHADOWS",
+            "_ADDITIONAL_LIGHTS",
+            "_ADDITIONAL_LIGHT_SHADOWS",
+            "_SHADOWS_SOFT",
+            "_CLUSTER_LIGHT_LOOP",
+            "_FORWARD_PLUS",
+            "DOTS_INSTANCING_ON",
+            "INSTANCING_ON",
+            "PROCEDURAL_INSTANCING_ON",
+            "LIGHTMAP_",
+            "DIRLIGHTMAP_",
+            "DYNAMICLIGHTMAP_",
+            "SHADOWS_SHADOWMASK",
+            "PROBE_VOLUMES_",
+            "_DBUFFER_",
+            "_SCREEN_SPACE_OCCLUSION",
+            "_LIGHT_LAYERS",
+            "_LIGHT_COOKIES",
+            "_WRITE_RENDERING_LAYERS",
+            "_GBUFFER_NORMALS_OCT",
+            "_RENDER_PASS_ENABLED",
+            "FOG_",
+            "DEBUG_DISPLAY",
+            "EDITOR_VISUALIZATION",
+            "LOD_FADE_CROSSFADE",
+            "STEREO_"
+        };
 
         private static readonly Regex CBufferBlockRegex = new Regex(
             @"CBUFFER_START\s*\(\s*UnityPerMaterial\s*\)([\s\S]*?)CBUFFER_END",
             RegexOptions.Compiled);
 
         private static readonly Regex CBufferStatementRegex = new Regex(
-            @"^\s*(?:uniform\s+)?([A-Za-z_]\w*)\s+([^;]+);",
+            @"^\s*(?:uniform\s+)?([A-Za-z_]\w*)\s+([^;#\r\n]+);",
             RegexOptions.Compiled | RegexOptions.Multiline);
 
         private static readonly Regex CustomMultiCompileRegex = new Regex(
@@ -100,10 +138,10 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
                 }
 
                 sumScore += r.mobileReadinessScore;
-                sumFp16 += r.fp16Ratio;
+                sumFp16 += r.fragmentFp16Ratio > 0f ? r.fragmentFp16Ratio : r.fp16Ratio;
                 summary.totalClipDiscardCount += r.alphaTestDiscardCount;
                 summary.totalInLoopTexSampleCount += r.textureSampleInLoopCount;
-                if (r.hasMismatchedSrpBatcherCBuffer)
+                if (r.hasMismatchedSrpBatcherCBuffer || r.hasConditionalPreprocessorInCBuffer)
                     summary.mismatchedCBufferCount++;
             }
 
@@ -121,11 +159,31 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
             return summary;
         }
 
+        public static bool ContainsProtectedGlobalEngineKeyword(string pragmaTail)
+        {
+            if (string.IsNullOrWhiteSpace(pragmaTail))
+                return false;
+
+            string[] tokens = pragmaTail.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < tokens.Length; i++)
+            {
+                string tok = tokens[i].Trim();
+                if (tok.Length == 0 || tok == "_") continue;
+                for (int p = 0; p < ProtectedGlobalEngineKeywordPrefixes.Length; p++)
+                {
+                    if (tok.StartsWith(ProtectedGlobalEngineKeywordPrefixes[p], StringComparison.Ordinal))
+                        return true;
+                }
+            }
+            return false;
+        }
+
         /// <summary>
-        /// Automatically patches common mobile HLSL hazards in shader source code:
-        /// 1. Unifies mismatched CBUFFER_START(UnityPerMaterial) blocks across passes for SRP Batcher compliance.
-        /// 2. Upgrades implicit-gradient SAMPLE_TEXTURE2D calls inside loop bodies to SAMPLE_TEXTURE2D_LOD(..., 0).
-        /// 3. Converts artist-toggled #pragma multi_compile directives to #pragma shader_feature_local.
+        /// Safely patches mobile HLSL hazards:
+        /// 1. Unifies mismatched or #ifdef-conditional CBUFFER_START(UnityPerMaterial) blocks unconditionally for SRP Batcher compliance.
+        /// 2. Upgrades implicit-gradient SAMPLE_TEXTURE2D / tex2D calls inside loop bodies to explicit LOD.
+        /// 3. Converts ONLY artist/material #pragma multi_compile directives to #pragma shader_feature_local,
+        ///    strictly preserving global URP/engine shadow, lighting, fog, lightmap, and DOTS_INSTANCING_ON keywords!
         /// </summary>
         public static ShaderAutoFixReport AutoFixShaderSource(
             string rawShaderSource,
@@ -143,6 +201,7 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
                 scoreBefore = before.mobileReadinessScore,
                 severityBefore = before.severity,
                 patchedSource = rawShaderSource ?? string.Empty,
+                unifiedDiff = string.Empty,
                 beforeAudit = before
             };
 
@@ -156,8 +215,9 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
 
             string working = rawShaderSource;
 
-            // 1. Unify mismatched CBUFFER_START(UnityPerMaterial) blocks across passes
-            if (unifyMismatchedSrpBatcherCBuffers && before.hasMismatchedSrpBatcherCBuffer)
+            // 1. Unify mismatched OR conditional-#ifdef CBUFFER_START(UnityPerMaterial) blocks across passes
+            if (unifyMismatchedSrpBatcherCBuffers &&
+                (before.hasMismatchedSrpBatcherCBuffer || before.hasConditionalPreprocessorInCBuffer))
             {
                 bool[] mask = BuildCommentAndStringMask(working);
                 MatchCollection allCbufferMatches = CBufferBlockRegex.Matches(working);
@@ -168,7 +228,7 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
                         activeMatches.Add(allCbufferMatches[m]);
                 }
 
-                if (activeMatches.Count > 1)
+                if (activeMatches.Count >= 1)
                 {
                     var canonicalFields = new List<(string type, string decl)>();
                     var seenFieldNames = new HashSet<string>(StringComparer.Ordinal);
@@ -177,7 +237,9 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
                     {
                         string rawBody = activeMatches[m].Groups[1].Value;
                         MobileHlslStaticAnalyzer.SanitizeCommentsAndStrings(rawBody, out _, out string uncommentedBody);
-                        string activeBody = MobileHlslStaticAnalyzer.StripDisabledPreprocessorBlocks(uncommentedBody);
+                        // Strip only dead #if 0 / #if false blocks while keeping both #ifdef and #else branches
+                        // so every variant's property is included unconditionally in UnityPerMaterial!
+                        string activeBody = StripOnlyIfZeroPreprocessorLines(uncommentedBody);
 
                         MatchCollection stmts = CBufferStatementRegex.Matches(activeBody);
                         for (int s = 0; s < stmts.Count; s++)
@@ -230,7 +292,7 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
                         }
                         working = sbReplace.ToString();
                         report.appliedFixes.Add(
-                            $"Unified {activeMatches.Count} CBUFFER_START(UnityPerMaterial) blocks across passes with {canonicalFields.Count} canonical properties for SRP Batcher compatibility.");
+                            $"Unified {activeMatches.Count} CBUFFER_START(UnityPerMaterial) block(s) with {canonicalFields.Count} unconditional properties for SRP Batcher compliance.");
                     }
                 }
             }
@@ -238,8 +300,7 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
             // 2. Upgrade in-loop SAMPLE_TEXTURE2D(tex, samp, uv) and tex2D(samp, uv) calls to explicit LOD
             if (fixInLoopTextureLods && before.textureSampleInLoopCount > 0)
             {
-                int replacedCount = 0;
-                working = UpgradeInLoopTextureSamplesToLod(working, out replacedCount);
+                working = UpgradeInLoopTextureSamplesToLod(working, out int replacedCount);
                 if (replacedCount > 0)
                 {
                     report.appliedFixes.Add(
@@ -247,11 +308,12 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
                 }
             }
 
-            // 3. Convert custom/artist #pragma multi_compile directives to #pragma shader_feature_local
+            // 3. Convert ONLY custom/artist #pragma multi_compile directives to #pragma shader_feature_local
             if (convertArtistMultiCompileToShaderFeature && before.multiCompileDirectiveCount > 0)
             {
                 bool[] pragmaMask = BuildCommentAndStringMask(working);
                 int convertedPragmas = 0;
+                int skippedGlobalPragmas = 0;
                 working = CustomMultiCompileRegex.Replace(working, match =>
                 {
                     if (match.Index < pragmaMask.Length && pragmaMask[match.Index])
@@ -261,14 +323,12 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
                     string stageSuffix = match.Groups[2].Success ? match.Groups[2].Value : string.Empty;
                     string tail = match.Groups[3].Value;
 
-                    // Preserve core URP systemic multi_compile directives unless high burst risk
-                    bool isCoreEngineShadowOrLight =
-                        tail.IndexOf("_MAIN_LIGHT_SHADOWS", StringComparison.Ordinal) >= 0 ||
-                        tail.IndexOf("_ADDITIONAL_LIGHTS", StringComparison.Ordinal) >= 0 ||
-                        tail.IndexOf("DOTS_INSTANCING_ON", StringComparison.Ordinal) >= 0;
-
-                    if (isCoreEngineShadowOrLight && before.estimatedKeywordBurstRiskScore < 64)
+                    // NEVER convert global engine/URP keywords to shader_feature_local!
+                    if (ContainsProtectedGlobalEngineKeyword(tail))
+                    {
+                        skippedGlobalPragmas++;
                         return match.Value;
+                    }
 
                     convertedPragmas++;
                     string localDirective;
@@ -282,21 +342,46 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
                     return prefix + localDirective + tail;
                 });
 
+                report.skippedGlobalMultiCompileCount = skippedGlobalPragmas;
                 if (convertedPragmas > 0)
                 {
                     report.appliedFixes.Add(
-                        $"Converted {convertedPragmas} #pragma multi_compile directive(s) to #pragma shader_feature_local to curb variant explosion.");
+                        $"Converted {convertedPragmas} custom/artist #pragma multi_compile directive(s) to #pragma shader_feature_local.");
+                }
+                if (skippedGlobalPragmas > 0)
+                {
+                    report.appliedFixes.Add(
+                        $"Preserved {skippedGlobalPragmas} global engine/URP #pragma multi_compile directive(s) intact (strip unused global permutations via MobileShaderStripProfile instead of shader_feature_local).");
                 }
             }
 
             ShaderSourceAuditResult after = MobileHlslStaticAnalyzer.AnalyzeShaderSource(working, safePath);
             report.patchedSource = working;
             report.modified = !string.Equals(rawShaderSource, working, StringComparison.Ordinal);
+            report.unifiedDiff = report.modified
+                ? MobileShaderCompilerAnalyzer.GenerateUnifiedDiff(rawShaderSource, working, safePath)
+                : string.Empty;
             report.afterAudit = after;
             report.scoreAfter = after.mobileReadinessScore;
             report.severityAfter = after.severity;
 
             return report;
+        }
+
+        private static string StripOnlyIfZeroPreprocessorLines(string uncommentedBody)
+        {
+            string withoutIfZero = MobileHlslStaticAnalyzer.StripDisabledPreprocessorBlocks(uncommentedBody);
+            var sb = new StringBuilder(withoutIfZero.Length);
+            using (var reader = new StringReader(withoutIfZero))
+            {
+                string line;
+                while ((line = reader.ReadLine()) != null)
+                {
+                    if (!line.TrimStart().StartsWith("#", StringComparison.Ordinal))
+                        sb.AppendLine(line);
+                }
+            }
+            return sb.ToString();
         }
 
         private static string UpgradeInLoopTextureSamplesToLod(string source, out int replacedCount)
@@ -309,7 +394,6 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
             var bodySpans = new List<(int start, int end)>();
             var doWhileTailPositions = new HashSet<int>();
 
-            // 1. Detect do { ... } while (...); loops
             MatchCollection doMatches = DoLoopHeaderRegex.Matches(source);
             for (int i = 0; i < doMatches.Count; i++)
             {
@@ -337,7 +421,6 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
                 }
             }
 
-            // 2. Detect for (...) and while (...) loops (including single-statement braceless loops)
             MatchCollection loops = ForOrWhileLoopHeaderRegex.Matches(source);
             for (int i = 0; i < loops.Count; i++)
             {
@@ -374,7 +457,6 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
             if (bodySpans.Count == 0)
                 return source;
 
-            // Merge overlapping or nested loop spans so each in-loop sample is upgraded exactly once
             bodySpans.Sort((a, b) => a.start != b.start ? a.start.CompareTo(b.start) : a.end.CompareTo(b.end));
             var merged = new List<(int start, int end)>(bodySpans.Count);
             var cur = bodySpans[0];
@@ -587,9 +669,26 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
             return mask;
         }
 
-        /// <summary>
-        /// Exports a structured MCP diagnostic JSON payload containing heatmap statistics and per-shader findings.
-        /// </summary>
+        public static string SanitizeProjectRelativePath(string rawPath)
+        {
+            if (string.IsNullOrWhiteSpace(rawPath))
+                return "Assets";
+
+            string normalized = rawPath.Trim().Replace('\\', '/').Trim('/');
+            if (normalized.Contains("..") || Path.IsPathRooted(rawPath.Trim()))
+                throw new ArgumentException("Path traversal or rooted paths outside the Unity project are forbidden.");
+
+            if (!normalized.Equals("Assets", StringComparison.Ordinal) &&
+                !normalized.StartsWith("Assets/", StringComparison.Ordinal) &&
+                !normalized.Equals("Packages", StringComparison.Ordinal) &&
+                !normalized.StartsWith("Packages/", StringComparison.Ordinal))
+            {
+                throw new ArgumentException("Target path must reside under 'Assets' or 'Packages'.");
+            }
+
+            return normalized;
+        }
+
         public static string ExportAuditReportToJson(IReadOnlyList<ShaderSourceAuditResult> results)
         {
             ShaderGuardHeatmapSummary heatmap = ComputeHeatmapSummary(results);
@@ -615,38 +714,51 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
             return sb.ToString();
         }
 
-        /// <summary>
-        /// Processes a JSON-RPC 2.0 request according to the Model Context Protocol (MCP) specification.
-        /// Supported methods: "initialize", "tools/list", "tools/call".
-        /// </summary>
         public static string HandleJsonRpcRequest(string jsonRpcRequest)
         {
             if (string.IsNullOrWhiteSpace(jsonRpcRequest))
-            {
                 return BuildJsonRpcError("null", -32700, "Parse error: Empty JSON-RPC request.");
-            }
 
             string trimmed = jsonRpcRequest.Trim();
             if (!trimmed.StartsWith("{", StringComparison.Ordinal) || !trimmed.EndsWith("}", StringComparison.Ordinal))
-            {
                 return BuildJsonRpcError("null", -32700, "Parse error: Malformed JSON object.");
-            }
 
-            string idRaw = ExtractJsonRpcIdRaw(trimmed);
+            bool hasId = TryGetDirectJsonPropertyValue(trimmed, "id", out string rawIdVal) && !string.IsNullOrEmpty(rawIdVal);
+            string idRaw = hasId ? rawIdVal : "null";
             string method = ExtractJsonStringField(trimmed, "method");
 
             if (string.IsNullOrEmpty(method))
-            {
                 return BuildJsonRpcError(idRaw, -32600, "Invalid Request: Missing 'method' field.");
-            }
+
+            if (!hasId || method.StartsWith("notifications/", StringComparison.Ordinal))
+                return string.Empty;
+
+            if (string.Equals(method, "ping", StringComparison.Ordinal))
+                return BuildJsonRpcResult(idRaw, "{}");
 
             if (string.Equals(method, "initialize", StringComparison.Ordinal))
             {
                 var res = new StringBuilder();
                 res.Append("{\"protocolVersion\":\"").Append(McpProtocolVersion).Append("\",");
-                res.Append("\"capabilities\":{\"tools\":{\"listChanged\":false}},");
+                res.Append("\"capabilities\":{\"tools\":{\"listChanged\":false},\"resources\":{\"subscribe\":false,\"listChanged\":false}},");
                 res.Append("\"serverInfo\":{\"name\":\"").Append(ServerName).Append("\",\"version\":\"").Append(PackageVersion).Append("\"}}");
                 return BuildJsonRpcResult(idRaw, res.ToString());
+            }
+
+            if (string.Equals(method, "resources/list", StringComparison.Ordinal))
+            {
+                string resList = "{\"resources\":[{\"uri\":\"" + LatestReportResourceUri +
+                                 "\",\"name\":\"Latest Mobile Shader Guard Audit\",\"mimeType\":\"application/json\"}]}";
+                return BuildJsonRpcResult(idRaw, resList);
+            }
+
+            if (string.Equals(method, "resources/read", StringComparison.Ordinal))
+            {
+                List<ShaderSourceAuditResult> results = MobileShaderGuardCli.ScanDirectoryShaders("Assets");
+                string reportJson = ExportAuditReportToJson(results);
+                string resRead = "{\"contents\":[{\"uri\":\"" + LatestReportResourceUri +
+                                 "\",\"mimeType\":\"application/json\",\"text\":\"" + EscapeJson(reportJson) + "\"}]}";
+                return BuildJsonRpcResult(idRaw, resRead);
             }
 
             if (string.Equals(method, "tools/list", StringComparison.Ordinal))
@@ -659,50 +771,73 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
                 string paramsObj = ExtractJsonObjectField(trimmed, "params") ?? trimmed;
                 string toolName = ExtractJsonStringField(paramsObj, "name");
                 if (string.IsNullOrEmpty(toolName))
-                {
                     return BuildJsonRpcError(idRaw, -32602, "Invalid params: Missing tool 'name' in tools/call.");
-                }
 
                 string argsObj = ExtractJsonObjectField(paramsObj, "arguments") ?? paramsObj;
 
-                if (string.Equals(toolName, "shader_guard.audit_shader_source", StringComparison.Ordinal))
+                try
                 {
-                    string source = ExtractJsonStringField(argsObj, "source");
-                    string assetPath = ExtractJsonStringField(argsObj, "assetPath");
-                    if (string.IsNullOrEmpty(assetPath)) assetPath = "<McpInlineShader.shader>";
+                    if (string.Equals(toolName, "shader_guard.audit_shader_source", StringComparison.Ordinal))
+                    {
+                        string source = ExtractJsonStringField(argsObj, "source");
+                        string assetPath = ExtractJsonStringField(argsObj, "assetPath");
+                        if (string.IsNullOrEmpty(assetPath)) assetPath = "<McpInlineShader.shader>";
 
-                    ShaderSourceAuditResult audit = MobileHlslStaticAnalyzer.AnalyzeShaderSource(source ?? string.Empty, assetPath);
-                    var sb = new StringBuilder();
-                    AppendAuditResultJson(sb, audit);
-                    return BuildJsonRpcToolCallResult(idRaw, sb.ToString());
+                        ShaderSourceAuditResult audit = MobileHlslStaticAnalyzer.AnalyzeShaderSource(source ?? string.Empty, assetPath);
+                        var sb = new StringBuilder();
+                        AppendAuditResultJson(sb, audit);
+                        return BuildJsonRpcToolCallResult(idRaw, sb.ToString());
+                    }
+
+                    if (string.Equals(toolName, "shader_guard.scan_directory", StringComparison.Ordinal))
+                    {
+                        string dir = SanitizeProjectRelativePath(ExtractJsonStringField(argsObj, "rootDirectory") ?? "Assets");
+                        List<ShaderSourceAuditResult> results = MobileShaderGuardCli.ScanDirectoryShaders(dir);
+                        string payload = ExportAuditReportToJson(results);
+                        return BuildJsonRpcToolCallResult(idRaw, payload);
+                    }
+
+                    if (string.Equals(toolName, "shader_guard.autofix_shader_source", StringComparison.Ordinal) ||
+                        string.Equals(toolName, "shader_guard.preview_autofix_diff", StringComparison.Ordinal))
+                    {
+                        string source = ExtractJsonStringField(argsObj, "source");
+                        string assetPath = ExtractJsonStringField(argsObj, "assetPath");
+                        if (string.IsNullOrEmpty(assetPath)) assetPath = "<McpInlineShader.shader>";
+                        bool unifyCBuffer = ExtractJsonBoolField(argsObj, "unifyMismatchedSrpBatcherCBuffers", true);
+                        bool fixLoopLod = ExtractJsonBoolField(argsObj, "fixInLoopTextureLods", true);
+                        bool fixMultiCompile = ExtractJsonBoolField(argsObj, "convertArtistMultiCompileToShaderFeature", true);
+
+                        ShaderAutoFixReport fixReport = AutoFixShaderSource(
+                            source ?? string.Empty,
+                            assetPath,
+                            unifyCBuffer,
+                            fixLoopLod,
+                            fixMultiCompile);
+                        string payload = SerializeAutoFixReportJson(fixReport);
+                        return BuildJsonRpcToolCallResult(idRaw, payload);
+                    }
+
+                    if (string.Equals(toolName, "shader_guard.compile_audit_shader_asset", StringComparison.Ordinal))
+                    {
+                        string assetPath = SanitizeProjectRelativePath(ExtractJsonStringField(argsObj, "assetPath") ?? string.Empty);
+                        var shader = AssetDatabase.LoadAssetAtPath<Shader>(assetPath);
+                        ShaderSourceAuditResult audit = MobileShaderCompilerAnalyzer.AuditCompiledShaderAsset(shader, assetPath);
+                        var sb = new StringBuilder();
+                        AppendAuditResultJson(sb, audit);
+                        return BuildJsonRpcToolCallResult(idRaw, sb.ToString());
+                    }
+
+                    if (string.Equals(toolName, "shader_guard.run_malioc_cycle_audit", StringComparison.Ordinal))
+                    {
+                        string filePath = SanitizeProjectRelativePath(ExtractJsonStringField(argsObj, "filePath") ?? string.Empty);
+                        string gpuCore = ExtractJsonStringField(argsObj, "targetGpuCore") ?? "Mali-G715";
+                        MaliocCycleMetrics metrics = MobileShaderCompilerAnalyzer.RunMaliocFragmentAudit(filePath, gpuCore);
+                        return BuildJsonRpcToolCallResult(idRaw, SerializeMaliocMetricsJson(metrics));
+                    }
                 }
-
-                if (string.Equals(toolName, "shader_guard.scan_directory", StringComparison.Ordinal))
+                catch (ArgumentException ex)
                 {
-                    string dir = ExtractJsonStringField(argsObj, "rootDirectory");
-                    if (string.IsNullOrEmpty(dir)) dir = "Assets";
-                    List<ShaderSourceAuditResult> results = MobileShaderGuardCli.ScanDirectoryShaders(dir);
-                    string payload = ExportAuditReportToJson(results);
-                    return BuildJsonRpcToolCallResult(idRaw, payload);
-                }
-
-                if (string.Equals(toolName, "shader_guard.autofix_shader_source", StringComparison.Ordinal))
-                {
-                    string source = ExtractJsonStringField(argsObj, "source");
-                    string assetPath = ExtractJsonStringField(argsObj, "assetPath");
-                    if (string.IsNullOrEmpty(assetPath)) assetPath = "<McpInlineShader.shader>";
-                    bool unifyCBuffer = ExtractJsonBoolField(argsObj, "unifyMismatchedSrpBatcherCBuffers", true);
-                    bool fixLoopLod = ExtractJsonBoolField(argsObj, "fixInLoopTextureLods", true);
-                    bool fixMultiCompile = ExtractJsonBoolField(argsObj, "convertArtistMultiCompileToShaderFeature", true);
-
-                    ShaderAutoFixReport fixReport = AutoFixShaderSource(
-                        source ?? string.Empty,
-                        assetPath,
-                        unifyCBuffer,
-                        fixLoopLod,
-                        fixMultiCompile);
-                    string payload = SerializeAutoFixReportJson(fixReport);
-                    return BuildJsonRpcToolCallResult(idRaw, payload);
+                    return BuildJsonRpcError(idRaw, -32602, $"Invalid params: {ex.Message}");
                 }
 
                 return BuildJsonRpcError(idRaw, -32602, $"Unknown tool '{EscapeJson(toolName)}'.");
@@ -711,9 +846,30 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
             return BuildJsonRpcError(idRaw, -32601, $"Method not found: '{EscapeJson(method)}'.");
         }
 
+        public static string SerializeMaliocMetricsJson(MaliocCycleMetrics m)
+        {
+            var sb = new StringBuilder(384);
+            sb.Append('{');
+            AppendJsonProp(sb, "executed", m.executed, true);
+            AppendJsonProp(sb, "targetGpuCore", m.targetGpuCore, true);
+            AppendJsonProp(sb, "workRegisters", m.workRegisters, true);
+            AppendJsonProp(sb, "uniformRegisters", m.uniformRegisters, true);
+            AppendJsonProp(sb, "hasStackSpilling", m.hasStackSpilling, true);
+            AppendJsonProp(sb, "stackSpillBytes", m.stackSpillBytes, true);
+            AppendJsonProp(sb, "fmaCycles", m.fmaCycles, true);
+            AppendJsonProp(sb, "cvtCycles", m.cvtCycles, true);
+            AppendJsonProp(sb, "sfuCycles", m.sfuCycles, true);
+            AppendJsonProp(sb, "loadStoreCycles", m.loadStoreCycles, true);
+            AppendJsonProp(sb, "textureCycles", m.textureCycles, true);
+            AppendJsonProp(sb, "boundPipeline", m.boundPipeline, true);
+            AppendJsonProp(sb, "rawDiagnosticSummary", m.rawDiagnosticSummary, false);
+            sb.Append('}');
+            return sb.ToString();
+        }
+
         public static string SerializeAutoFixReportJson(ShaderAutoFixReport report)
         {
-            var sb = new StringBuilder(1024);
+            var sb = new StringBuilder(1536);
             sb.Append('{');
             AppendJsonProp(sb, "assetPath", report.assetPath, true);
             AppendJsonProp(sb, "modified", report.modified, true);
@@ -721,7 +877,9 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
             AppendJsonProp(sb, "scoreAfter", report.scoreAfter, true);
             AppendJsonProp(sb, "severityBefore", report.severityBefore.ToString(), true);
             AppendJsonProp(sb, "severityAfter", report.severityAfter.ToString(), true);
+            AppendJsonProp(sb, "skippedGlobalMultiCompileCount", report.skippedGlobalMultiCompileCount, true);
             AppendJsonProp(sb, "patchedSource", report.patchedSource, true);
+            AppendJsonProp(sb, "unifiedDiff", report.unifiedDiff, true);
             sb.Append("\"appliedFixes\":[");
             if (report.appliedFixes != null)
             {
@@ -738,9 +896,12 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
         private static string BuildToolsListJson()
         {
             return "{\"tools\":[" +
-                "{\"name\":\"shader_guard.audit_shader_source\",\"description\":\"Audits HLSL/ShaderLab source code for mobile TBDR GPU anti-patterns (FP16 vs FP32 register pressure, clip/discard/SV_Depth Early-Z hazards, in-loop texture fetches, SRP Batcher CBUFFER mismatches, and variant explosion).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"source\":{\"type\":\"string\"},\"assetPath\":{\"type\":\"string\"}},\"required\":[\"source\"]}}," +
-                "{\"name\":\"shader_guard.scan_directory\",\"description\":\"Scans a project directory for .shader, .hlsl, and .cginc files and returns a complete JSON report with severity heatmap statistics.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"rootDirectory\":{\"type\":\"string\"}}}}," +
-                "{\"name\":\"shader_guard.autofix_shader_source\",\"description\":\"Automatically fixes mobile HLSL hazards by unifying mismatched CBUFFER_START(UnityPerMaterial) blocks across passes, converting in-loop SAMPLE_TEXTURE2D to SAMPLE_TEXTURE2D_LOD, and converting artist #pragma multi_compile directives to shader_feature_local.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"source\":{\"type\":\"string\"},\"assetPath\":{\"type\":\"string\"}},\"required\":[\"source\"]}}" +
+                "{\"name\":\"shader_guard.audit_shader_source\",\"description\":\"Audits HLSL/ShaderLab source code for stage-aware FP16 vs FP32 register pressure, clip/discard/SV_Depth Early-Z hazards, in-loop texture fetches, SRP Batcher CBUFFER/#ifdef mismatches, and pass-wise variant counts.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"source\":{\"type\":\"string\"},\"assetPath\":{\"type\":\"string\"}},\"required\":[\"source\"]}}," +
+                "{\"name\":\"shader_guard.scan_directory\",\"description\":\"Scans a project directory for .shader, .shadergraph, .hlsl, and .cginc files and returns a complete JSON report with severity heatmap statistics.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"rootDirectory\":{\"type\":\"string\"}}}}," +
+                "{\"name\":\"shader_guard.autofix_shader_source\",\"description\":\"Safely fixes mobile HLSL hazards (unifies CBUFFER_START(UnityPerMaterial), upgrades in-loop texture LODs, converts artist multi_compile to shader_feature_local while preserving global URP keywords) and returns unified diff.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"source\":{\"type\":\"string\"},\"assetPath\":{\"type\":\"string\"}},\"required\":[\"source\"]}}," +
+                "{\"name\":\"shader_guard.preview_autofix_diff\",\"description\":\"Generates a Before/After unified diff preview for safe mobile HLSL remediation.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"source\":{\"type\":\"string\"},\"assetPath\":{\"type\":\"string\"}},\"required\":[\"source\"]}}," +
+                "{\"name\":\"shader_guard.compile_audit_shader_asset\",\"description\":\"Compiles and audits a .shader or .shadergraph asset via UnityEditor.ShaderUtil.GetShaderData (resolving all #include chains and ConstantBuffer byte sizes).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"assetPath\":{\"type\":\"string\"}},\"required\":[\"assetPath\"]}}," +
+                "{\"name\":\"shader_guard.run_malioc_cycle_audit\",\"description\":\"Runs ARM Mali Offline Compiler (malioc) if installed to inspect work registers, stack spilling, and FMA/LS/T hardware cycle counts.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"filePath\":{\"type\":\"string\"},\"targetGpuCore\":{\"type\":\"string\"}},\"required\":[\"filePath\"]}}" +
                 "]}";
         }
 
@@ -769,9 +930,11 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
             sb.Append('{');
             AppendJsonProp(sb, "shaderName", r.shaderName, true);
             AppendJsonProp(sb, "assetPath", r.assetPath, true);
+            AppendJsonProp(sb, "passCount", Math.Max(1, r.passCount), true);
             AppendJsonProp(sb, "severity", r.severity.ToString(), true);
             AppendJsonProp(sb, "mobileReadinessScore", r.mobileReadinessScore, true);
             AppendJsonProp(sb, "fp16Ratio", r.fp16Ratio, true);
+            AppendJsonProp(sb, "fragmentFp16Ratio", r.fragmentFp16Ratio, true);
             AppendJsonProp(sb, "fp16DeclarationsCount", r.fp16DeclarationsCount, true);
             AppendJsonProp(sb, "fp32DeclarationsCount", r.fp32DeclarationsCount, true);
             AppendJsonProp(sb, "alphaTestDiscardCount", r.alphaTestDiscardCount, true);
@@ -786,6 +949,8 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
             AppendJsonProp(sb, "estimatedKeywordBurstRiskScore", r.estimatedKeywordBurstRiskScore, true);
             AppendJsonProp(sb, "hasSrpBatcherCBuffer", r.hasSrpBatcherCBuffer, true);
             AppendJsonProp(sb, "hasMismatchedSrpBatcherCBuffer", r.hasMismatchedSrpBatcherCBuffer, true);
+            AppendJsonProp(sb, "hasConditionalPreprocessorInCBuffer", r.hasConditionalPreprocessorInCBuffer, true);
+            AppendJsonProp(sb, "compiledUnityPerMaterialBytes", r.compiledUnityPerMaterialBytes, true);
             AppendJsonProp(sb, "cbufferPassCount", r.cbufferPassCount, true);
             sb.Append("\"diagnostics\":[");
             if (r.diagnostics != null)
@@ -875,9 +1040,7 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
         internal static string ExtractJsonRpcIdRaw(string json)
         {
             if (TryGetDirectJsonPropertyValue(json, "id", out string rawVal) && !string.IsNullOrEmpty(rawVal))
-            {
                 return rawVal;
-            }
             return "null";
         }
 
@@ -946,7 +1109,7 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
                     i++;
                 if (i >= len || s[i] != ':')
                     break;
-                i++; // skip ':'
+                i++;
 
                 while (i < len && char.IsWhiteSpace(s[i]))
                     i++;

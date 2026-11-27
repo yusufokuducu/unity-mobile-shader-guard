@@ -42,6 +42,8 @@ namespace YusufOkuducu.MobileShaderGuard
         public bool stripLightLayersAndCookies = true;
         public bool stripDBufferAndDecalKeywords = true;
         public bool stripDeferredGBufferKeywords = true;
+        [Tooltip("Keep FALSE on mobile TBDR GPUs! _RENDER_PASS_ENABLED enables on-chip Native RenderPass framebuffer fetch.")]
+        public bool stripNativeRenderPassKeyword = false;
         public bool stripXrStereoKeywordsWhenNonVr = false;
         public bool stripFogExpAndLinear = false;
 
@@ -138,6 +140,9 @@ namespace YusufOkuducu.MobileShaderGuard
             if (stripDeferredGBufferKeywords)
             {
                 set.Add("_GBUFFER_NORMALS_OCT");
+            }
+            if (stripNativeRenderPassKeyword)
+            {
                 set.Add("_RENDER_PASS_ENABLED");
             }
             if (stripXrStereoKeywordsWhenNonVr)
@@ -200,10 +205,6 @@ namespace YusufOkuducu.MobileShaderGuard
             return false;
         }
 
-        /// <summary>
-        /// Evaluates whether a specific shader variant should be stripped based on the profile's
-        /// whitelist, pass filter, forbidden single keywords, and forbidden co-occurring keyword pairs.
-        /// </summary>
         public bool ShouldStripVariant(
             string shaderName,
             string passName,
