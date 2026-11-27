@@ -7,7 +7,7 @@ namespace YusufOkuducu.MobileShaderGuard.Editor.PipelineCli
 {
     public static class MobileShaderGuardPipelineCommands
     {
-        [CliCommand("shader_guard", "scan", "Scan project .shader, .shadergraph, .hlsl, and .cginc files for mobile TBDR hazards", MainThreadRequired = true)]
+        [CliCommand("shader_guard_scan", "Scan project .shader, .shadergraph, .hlsl, and .cginc files for mobile TBDR hazards", MainThreadRequired = true, Tags = new[] { "shader_guard" })]
         public static string ScanProjectShaders(
             [CliArg("folder", "Project-relative directory under Assets/ or Packages/")] string folder = "Assets")
         {
@@ -15,7 +15,7 @@ namespace YusufOkuducu.MobileShaderGuard.Editor.PipelineCli
             return MobileShaderGuardCli.RunMcpAuditJson(safeFolder);
         }
 
-        [CliCommand("shader_guard", "compile_audit", "Compile-audit a Shader or ShaderGraph asset via ShaderUtil.GetShaderData", MainThreadRequired = true)]
+        [CliCommand("shader_guard_compile_audit", "Compile-audit a Shader or ShaderGraph asset via ShaderUtil.GetShaderData", MainThreadRequired = true, Tags = new[] { "shader_guard" })]
         public static string CompileAuditAsset(
             [CliArg("assetPath", "Asset path to .shader or .shadergraph", Required = true)] string assetPath)
         {
@@ -25,7 +25,7 @@ namespace YusufOkuducu.MobileShaderGuard.Editor.PipelineCli
             return MobileShaderGuardMcpBridge.ExportAuditReportToJson(new[] { audit });
         }
 
-        [CliCommand("shader_guard", "preview_autofix", "Generate a safe Before/After unified diff for mobile HLSL auto-fixes without mutating global URP keywords", MainThreadRequired = true)]
+        [CliCommand("shader_guard_preview_autofix", "Generate a safe Before/After unified diff for mobile HLSL auto-fixes without mutating global URP keywords", MainThreadRequired = true, Tags = new[] { "shader_guard" })]
         public static string PreviewAutoFix(
             [CliArg("assetPath", "Asset path to .shader or .hlsl", Required = true)] string assetPath)
         {

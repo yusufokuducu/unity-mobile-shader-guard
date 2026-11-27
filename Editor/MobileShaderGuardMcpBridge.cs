@@ -53,7 +53,7 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
     public static class MobileShaderGuardMcpBridge
     {
         public const string ServerName = "unity-mobile-shader-guard";
-        public const string PackageVersion = "2.0.0";
+        public const string PackageVersion = "2.0.1";
         public const string McpProtocolVersion = "2024-11-05";
         public const string LatestReportResourceUri = "mcp://unity-mobile-shader-guard/latest-report";
 

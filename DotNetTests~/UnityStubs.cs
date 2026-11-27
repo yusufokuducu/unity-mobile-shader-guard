@@ -164,8 +164,7 @@ namespace Unity.Pipeline.Commands
     {
         public bool MainThreadRequired { get; set; } = true;
         public string[] Tags { get; set; }
-        public CliCommandAttribute(string name, string description = "") { }
-        public CliCommandAttribute(string group, string name, string description = "") { }
+        public CliCommandAttribute(string name, string description) { }
     }
 
     [AttributeUsage(AttributeTargets.Parameter)]
@@ -233,6 +232,7 @@ namespace UnityEditor
         public sealed class Pass
         {
             public string Name { get; set; }
+            public string SourceCode { get; set; }
             public bool IsGrabPass { get; set; }
             public bool HasShaderStage(Rendering.ShaderType stage) => true;
             public PreprocessedVariant PreprocessVariant(Rendering.ShaderType stage, string[] keywords, Rendering.ShaderCompilerPlatform platform, BuildTarget target, bool stripLineDirectives) => default;

@@ -590,7 +590,7 @@ Shader ""Custom/UrpLitSafeFix""
             string initRes = MobileShaderGuardMcpBridge.HandleJsonRpcRequest(
                 @"{""jsonrpc"":""2.0"",""id"":1,""method"":""initialize""}");
             StringAssert.Contains(@"""protocolVersion"":""2024-11-05""", initRes);
-            StringAssert.Contains(@"""version"":""2.0.0""", initRes);
+            StringAssert.Contains(@"""version"":""2.0.1""", initRes);
 
             Assert.AreEqual(string.Empty, MobileShaderGuardMcpBridge.HandleJsonRpcRequest(
                 @"{""jsonrpc"":""2.0"",""method"":""notifications/initialized""}"));

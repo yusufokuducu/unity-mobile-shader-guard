@@ -1,6 +1,6 @@
 {
   "name": "com.yusufokuducu.mobile-shader-guard",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "displayName": "Mobile Shader Guard: HLSL Compiler Analyzer & Variant Stripper",
   "description": "Unity ShaderUtil.GetShaderData compiler & stage-aware HLSL/ShaderGraph analyzer for mobile TBDR GPUs (Fragment FP16 register pressure, Early-Z/HSR hazards, SRP Batcher CBUFFER/#ifdef verification, optional ARM malioc cycles), safe Diff-Preview auto-fixer, IPreprocessShaders variant stripper, virtualized UI Toolkit Painter2D dashboard, and dual-channel Live MCP Server.",
   "unity": "2022.3",

@@ -72,11 +72,11 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
                 return MobileHlslStaticAnalyzer.AnalyzeShaderFile(resolvedPath);
             }
 
-            int subIdx = Mathf.Clamp(data.ActiveSubshaderIndex, 0, data.SubshaderCount - 1);
+            int subIdx = SelectBestSubshaderIndex(data);
             ShaderData.Subshader subshader = data.GetSubshader(subIdx);
             int passCount = subshader != null ? subshader.PassCount : 0;
 
-            var expandedFragments = new StringBuilder(8192);
+            var expandedPassSource = new StringBuilder(8192);
             int firstPerMaterialSize = -1;
             bool hasPerMaterialCBuffer = false;
             bool hasPerMaterialMismatch = false;
@@ -96,27 +96,59 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
                 long estPassPerms = passKwCount > 0 ? (1L << Math.Min(16, passKwCount)) : 1L;
                 summedPassVariants = Math.Min(1048576L, summedPassVariants + estPassPerms);
 
-                if (pass.HasShaderStage(ShaderType.Fragment))
+                // Prefer pass.SourceCode (author HLSL & ShaderGraph-generated HLSL without 600KB of dead Core.hlsl library code),
+                // falling back to Vulkan PreprocessVariant (note: on Vulkan/GLES3x, Unity stores all stages under ShaderType.Vertex).
+                string passCode = pass.SourceCode;
+                if (string.IsNullOrEmpty(passCode) && (pass.HasShaderStage(ShaderType.Vertex) || pass.HasShaderStage(ShaderType.Fragment)))
                 {
                     ShaderData.PreprocessedVariant pre = pass.PreprocessVariant(
-                        ShaderType.Fragment,
+                        ShaderType.Vertex,
                         Array.Empty<string>(),
                         ShaderCompilerPlatform.Vulkan,
                         BuildTarget.Android,
                         true);
-
-                    if (pre.Success && !string.IsNullOrEmpty(pre.PreprocessedCode))
+                    if (!pre.Success || string.IsNullOrEmpty(pre.PreprocessedCode))
                     {
-                        expandedFragments.AppendLine("HLSLPROGRAM");
-                        expandedFragments.AppendLine(pre.PreprocessedCode);
-                        expandedFragments.AppendLine("ENDHLSL");
+                        pre = pass.PreprocessVariant(
+                            ShaderType.Fragment,
+                            Array.Empty<string>(),
+                            ShaderCompilerPlatform.Vulkan,
+                            BuildTarget.Android,
+                            true);
                     }
+                    if (pre.Success && !string.IsNullOrEmpty(pre.PreprocessedCode))
+                        passCode = pre.PreprocessedCode;
+                }
 
+                if (!string.IsNullOrEmpty(passCode))
+                {
+                    bool hasProgramFence = passCode.IndexOf("HLSLPROGRAM", StringComparison.Ordinal) >= 0 ||
+                                           passCode.IndexOf("CGPROGRAM", StringComparison.Ordinal) >= 0;
+                    if (!hasProgramFence)
+                        expandedPassSource.AppendLine("HLSLPROGRAM");
+                    expandedPassSource.AppendLine(passCode);
+                    if (!hasProgramFence)
+                        expandedPassSource.AppendLine("ENDHLSL");
+                }
+
+                // Compile for Android Vulkan to inspect real compiled UnityPerMaterial ConstantBuffer byte sizes.
+                // Unity packs all stages under ShaderType.Vertex for Vulkan/GLES3x; fall back to Fragment if empty.
+                if (pass.HasShaderStage(ShaderType.Fragment) || pass.HasShaderStage(ShaderType.Vertex))
+                {
                     ShaderData.VariantCompileInfo compiled = pass.CompileVariant(
-                        ShaderType.Fragment,
+                        ShaderType.Vertex,
                         Array.Empty<string>(),
                         ShaderCompilerPlatform.Vulkan,
                         BuildTarget.Android);
+
+                    if (!compiled.Success || compiled.ConstantBuffers == null || compiled.ConstantBuffers.Length == 0)
+                    {
+                        compiled = pass.CompileVariant(
+                            ShaderType.Fragment,
+                            Array.Empty<string>(),
+                            ShaderCompilerPlatform.Vulkan,
+                            BuildTarget.Android);
+                    }
 
                     if (compiled.Success && compiled.ConstantBuffers != null)
                     {
@@ -137,8 +169,8 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
                 }
             }
 
-            ShaderSourceAuditResult result = expandedFragments.Length > 0
-                ? MobileHlslStaticAnalyzer.AnalyzeShaderSource(expandedFragments.ToString(), resolvedPath)
+            ShaderSourceAuditResult result = expandedPassSource.Length > 0
+                ? MobileHlslStaticAnalyzer.AnalyzeShaderSource(expandedPassSource.ToString(), resolvedPath)
                 : MobileHlslStaticAnalyzer.AnalyzeShaderFile(resolvedPath);
 
             result.shaderName = shader.name;
@@ -157,6 +189,32 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
 
             MobileHlslStaticAnalyzer.EvaluateDiagnostics(result);
             return result;
+        }
+
+        private static int SelectBestSubshaderIndex(ShaderData data)
+        {
+            int activeIdx = Mathf.Clamp(data.ActiveSubshaderIndex, 0, data.SubshaderCount - 1);
+            ShaderData.Subshader activeSub = data.GetSubshader(activeIdx);
+            int bestIdx = activeIdx;
+            int bestPasses = activeSub != null ? activeSub.PassCount : 0;
+
+            // In batchmode/NullGfxDevice, Unity activates the 1-pass fallback subshader (e.g. Sub[2] on URP/Lit).
+            // Prefer the primary multi-pass subshader so headless CI audits the real SRP shader passes.
+            if (bestPasses <= 1 && data.SubshaderCount > 1)
+            {
+                for (int i = 0; i < data.SubshaderCount; i++)
+                {
+                    ShaderData.Subshader sub = data.GetSubshader(i);
+                    int pCount = sub != null ? sub.PassCount : 0;
+                    if (pCount > bestPasses)
+                    {
+                        bestPasses = pCount;
+                        bestIdx = i;
+                    }
+                }
+            }
+
+            return bestIdx;
         }
 
         /// <summary>
