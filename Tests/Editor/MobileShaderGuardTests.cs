@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Text;
@@ -753,6 +754,75 @@ Shader ""Custom/UrpLitSafeFix""
             StringAssert.Contains("\"isError\":false", rpcResponse);
 
             Assert.IsNotNull(typeof(MobileShaderGuardCli).GetMethod("RunMcpAuditJson", Type.EmptyTypes));
+        }
+
+        [Test]
+        public void LocalIncludeExpander_DetectsHazardsAndCBufferInsideIncludedHlslAndHandlesCycles()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "MobileShaderGuardIncludeTest_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                string commonPath = Path.Combine(tempDir, "CustomLogic.hlsl");
+                string cyclicPath = Path.Combine(tempDir, "CycleB.hlsl");
+                string shaderPath = Path.Combine(tempDir, "UsingInclude.shader");
+
+                File.WriteAllText(commonPath, @"
+#include ""CycleB.hlsl""
+CBUFFER_START(UnityPerMaterial)
+    float4 _BaseColor;
+    #ifdef _COND_BREAK
+    float4 _Extra;
+    #endif
+CBUFFER_END
+float4 ComputeFrag(float2 uv)
+{
+    float4 a = _BaseColor;
+    float4 b = a * 2.0; float4 c = b + a; float4 d = c * b; float4 e = d + c;
+    float4 f = e * d; float4 g = f + e; float4 h = g * f; float4 k = h + g;
+    for (int i = 0; i < 4; i++) { a += SAMPLE_TEXTURE2D(_MainTex, sampler_MainTex, uv); }
+    clip(a.a - 0.5);
+    return a + k;
+}
+");
+                File.WriteAllText(cyclicPath, @"#include ""CustomLogic.hlsl""");
+                File.WriteAllText(shaderPath, @"
+Shader ""Custom/UsingInclude""
+{
+    SubShader
+    {
+        Pass
+        {
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            #include ""Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl""
+            #include ""CustomLogic.hlsl""
+            float4 vert(float4 p : POSITION) : SV_Position { return p; }
+            float4 frag(float2 uv : TEXCOORD0) : SV_Target { return ComputeFrag(uv); }
+            ENDHLSL
+        }
+    }
+}
+");
+
+                ShaderSourceAuditResult audit = MobileHlslStaticAnalyzer.AnalyzeShaderFile(shaderPath);
+                Assert.IsTrue(audit.hasSrpBatcherCBuffer, "UnityPerMaterial inside local #include must be detected.");
+                Assert.IsTrue(audit.hasConditionalPreprocessorInCBuffer, "#ifdef inside included UnityPerMaterial must be detected.");
+                Assert.AreEqual(1, audit.alphaTestDiscardCount, "clip() inside local #include must be detected.");
+                Assert.AreEqual(1, audit.textureSampleInLoopCount, "In-loop SAMPLE_TEXTURE2D inside local #include must be detected.");
+                Assert.AreEqual(MobileShaderHazardSeverity.Critical, audit.severity);
+
+                // Null shader passed to AuditCompiledShaderAsset must NOT report Good!
+                ShaderSourceAuditResult nullAudit = MobileShaderCompilerAnalyzer.AuditCompiledShaderAsset(null, "Assets/Missing.shader");
+                Assert.AreEqual(MobileShaderHazardSeverity.Warning, nullAudit.severity);
+                Assert.AreEqual(0, nullAudit.mobileReadinessScore);
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir))
+                    Directory.Delete(tempDir, true);
+            }
         }
     }
 

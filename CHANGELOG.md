@@ -8,7 +8,8 @@ All notable changes to `com.yusufokuducu.mobile-shader-guard` are documented in 
 - **Unity `6000.6.0f1` `ShaderUtil.GetShaderData` & `com.unity.pipeline` `0.8.0-exp.1` Verification**:
   - Pinned `versionDefines` to `com.unity.pipeline` `0.8.0-exp.1`, referenced `Unity.Pipeline.Attributes`, and fixed `[CliCommand]` attributes to the 2-argument signature with `Tags` (`shader_guard_scan`, `shader_guard_compile_audit`, `shader_guard_preview_autofix`).
   - Fixed `MobileShaderCompilerAnalyzer.AuditCompiledShaderAsset` for Vulkan/GLES3x compilation: Unity packs all Vulkan/GLES3x shader stages under `ShaderType.Vertex` (querying `ShaderType.Fragment` silently returned empty bytecode and empty `ConstantBuffers`). Compiled `UnityPerMaterial` byte layouts now resolve accurately on real `.shader` and `.shadergraph` assets (e.g., URP/Lit 208B, ShaderGraph 176B, custom HLSL 60B).
-  - Selected the primary multi-pass SRP subshader (`Sub[0]`) when headless `-batchmode`/`NullGfxDevice` activates a 1-pass fallback subshader, and analyzed `pass.SourceCode` directly (falling back to `PreprocessVariant`) to avoid scanning 600 KB of dead URP library code per pass.
+  - Selected the primary multi-pass SRP subshader (`Sub[0]`) when headless `-batchmode`/`NullGfxDevice` activates a 1-pass fallback subshader, analyzed `pass.SourceCode` with cycle-safe project-local `#include` expansion (`ExpandProjectLocalIncludes`, skipping `Packages/com.unity.*` / built-in `.cginc` library headers) across both static and compiler audits, and filtered built-in mutually-exclusive stereo/engine keywords out of `GetPassKeywords` variant counts.
+  - Hardened `AuditCompiledShaderAsset(null)` (returns `Warning` / score `0` instead of `Good`) and `shader_guard_preview_autofix` (rejects missing files and returns real compiled audit metrics rather than false `100 / Good` scores on `.shadergraph` JSON assets).
 
 ## [2.0.0] - 2026-11-26
 

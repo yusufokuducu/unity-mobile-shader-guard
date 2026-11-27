@@ -62,7 +62,9 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
                 {
                     assetPath = resolvedPath,
                     shaderName = "<Null>",
-                    diagnostics = new List<string> { "Null Shader reference." }
+                    severity = MobileShaderHazardSeverity.Warning,
+                    mobileReadinessScore = 0,
+                    diagnostics = new List<string> { $"Shader asset not found or failed to load at '{resolvedPath}'." }
                 };
             }
 
@@ -91,14 +93,18 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
 
                 var passId = new PassIdentifier((uint)subIdx, (uint)p);
                 LocalKeyword[] passKeywords = ShaderUtil.GetPassKeywords(shader, passId);
-                int passKwCount = passKeywords != null ? passKeywords.Length : 0;
-                // Conservative active variant estimate bounded per pass
-                long estPassPerms = passKwCount > 0 ? (1L << Math.Min(16, passKwCount)) : 1L;
+                int userPassKwCount = CountNonBuiltInPassKeywords(passKeywords);
+                // Conservative user-keyword variant estimate bounded per pass (excluding built-in mutually-exclusive stereo/engine keywords)
+                long estPassPerms = userPassKwCount > 0 ? (1L << Math.Min(16, userPassKwCount)) : 1L;
                 summedPassVariants = Math.Min(1048576L, summedPassVariants + estPassPerms);
 
                 // Prefer pass.SourceCode (author HLSL & ShaderGraph-generated HLSL without 600KB of dead Core.hlsl library code),
-                // falling back to Vulkan PreprocessVariant (note: on Vulkan/GLES3x, Unity stores all stages under ShaderType.Vertex).
+                // expanding project-local #include files, and falling back to Vulkan PreprocessVariant if SourceCode is empty
+                // (note: on Vulkan/GLES3x, Unity stores all stages under ShaderType.Vertex).
                 string passCode = pass.SourceCode;
+                if (!string.IsNullOrEmpty(passCode) && !string.IsNullOrEmpty(resolvedPath))
+                    passCode = MobileHlslStaticAnalyzer.ExpandProjectLocalIncludes(passCode, resolvedPath);
+
                 if (string.IsNullOrEmpty(passCode) && (pass.HasShaderStage(ShaderType.Vertex) || pass.HasShaderStage(ShaderType.Fragment)))
                 {
                     ShaderData.PreprocessedVariant pre = pass.PreprocessVariant(
@@ -184,11 +190,61 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
                     result.hasMismatchedSrpBatcherCBuffer = true;
             }
 
-            if (summedPassVariants > result.estimatedKeywordBurstRiskScore)
+            if (summedPassVariants > result.estimatedKeywordBurstRiskScore &&
+                (result.multiCompileDirectiveCount == 0 && result.shaderFeatureDirectiveCount == 0 || summedPassVariants > 2))
+            {
                 result.estimatedKeywordBurstRiskScore = (int)summedPassVariants;
+            }
 
             MobileHlslStaticAnalyzer.EvaluateDiagnostics(result);
             return result;
+        }
+
+        private static readonly string[] BuiltInEnginePassKeywordPrefixes =
+        {
+            "STEREO_",
+            "UNITY_SINGLE_PASS_STEREO",
+            "INSTANCING_ON",
+            "PROCEDURAL_INSTANCING_ON",
+            "DOTS_INSTANCING_ON",
+            "EDITOR_VISUALIZATION",
+            "DEBUG_DISPLAY",
+            "FOG_",
+            "LIGHTMAP_",
+            "DIRLIGHTMAP_",
+            "DYNAMICLIGHTMAP_",
+            "LIGHTPROBE_SH",
+            "SHADOWS_SHADOWMASK",
+            "LOD_FADE_CROSSFADE",
+            "_WRITE_RENDERING_LAYERS",
+            "PROBE_VOLUMES_"
+        };
+
+        private static int CountNonBuiltInPassKeywords(LocalKeyword[] keywords)
+        {
+            if (keywords == null || keywords.Length == 0)
+                return 0;
+
+            int count = 0;
+            for (int i = 0; i < keywords.Length; i++)
+            {
+                string name = keywords[i].name;
+                if (string.IsNullOrWhiteSpace(name))
+                    continue;
+
+                bool isEngine = false;
+                for (int p = 0; p < BuiltInEnginePassKeywordPrefixes.Length; p++)
+                {
+                    if (name.StartsWith(BuiltInEnginePassKeywordPrefixes[p], StringComparison.Ordinal))
+                    {
+                        isEngine = true;
+                        break;
+                    }
+                }
+                if (!isEngine)
+                    count++;
+            }
+            return count;
         }
 
         private static int SelectBestSubshaderIndex(ShaderData data)

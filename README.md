@@ -1,8 +1,8 @@
-# Unity Mobile Shader Guard: Compiler & HLSL Analyzer (`v2.0.0`)
+# Unity Mobile Shader Guard: Compiler & HLSL Analyzer (`v2.0.1`)
 
 [![CI](https://github.com/yusufokuducu/unity-mobile-shader-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/yusufokuducu/unity-mobile-shader-guard/actions/workflows/ci.yml)
 [![Unity 2022.3+ | Unity 6](https://img.shields.io/badge/Unity-2022.3%2B%20%7C%20Unity%206000.6-black?logo=unity)](https://unity.com)
-[![Version](https://img.shields.io/badge/version-2.0.0-brightgreen.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-2.0.1-brightgreen.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 Engine-backed **`UnityEditor.ShaderUtil.GetShaderData` compiler & stage-aware HLSL/ShaderGraph analyzer** for mobile TBDR GPUs (`Mali`, `Adreno`, `Apple GPU`), **safe Diff-Preview auto-fixer**, **`IPreprocessShaders` variant stripper**, **optional ARM `malioc` cycle inspector**, **virtualized UI Toolkit `Painter2D` dashboard**, and **dual-channel Live MCP Server**.
@@ -18,7 +18,8 @@ Engine-backed **`UnityEditor.ShaderUtil.GetShaderData` compiler & stage-aware HL
 - **Global-Keyword-Safe Auto-Fixer & Unified Diff Preview**:
   - Preserves global URP/engine keywords (`_MAIN_LIGHT_SHADOWS*`, `_ADDITIONAL_LIGHTS*`, `DOTS_INSTANCING_ON`, `_RENDER_PASS_ENABLED`, `FOG_*`, `LIGHTMAP_*`) intact while converting artist pragmas to `shader_feature_local`, unifying conditional `UnityPerMaterial` blocks, and generating Before/After unified diffs.
 - **Optional ARM `malioc` Hardware Cycle & Stack Spilling Analyzer**.
-- **Dual-Channel Live MCP Server (`unity mcp` `[CliCommand]` + Secure `127.0.0.1` HTTP)** & **Virtualized 20,000+ Row `MultiColumnListView`**.
+- **Dual-Channel Live MCP Server (`unity mcp` `[CliCommand]` + Secure `127.0.0.1` HTTP)** & **Virtualized 20,000+ Row `MultiColumnListView`**:
+  - Zero-config `[CliCommand]` tools when `com.unity.pipeline` (`0.8.0-exp.1`) is installed (`shader_guard_scan`, `shader_guard_compile_audit`, `shader_guard_preview_autofix`).
 
 ---
 

@@ -1,4 +1,5 @@
 #if YUSUF_UNITY_PIPELINE_CLI
+using System;
 using Unity.Pipeline.Commands;
 using UnityEditor;
 using UnityEngine;
@@ -30,7 +31,31 @@ namespace YusufOkuducu.MobileShaderGuard.Editor.PipelineCli
             [CliArg("assetPath", "Asset path to .shader or .hlsl", Required = true)] string assetPath)
         {
             string safePath = MobileShaderGuardMcpBridge.SanitizeProjectRelativePath(assetPath);
-            string source = System.IO.File.Exists(safePath) ? System.IO.File.ReadAllText(safePath) : string.Empty;
+            if (!System.IO.File.Exists(safePath))
+                throw new System.IO.FileNotFoundException($"Shader file not found at '{safePath}'.", safePath);
+
+            if (safePath.EndsWith(".shadergraph", StringComparison.OrdinalIgnoreCase))
+            {
+                var sgShader = AssetDatabase.LoadAssetAtPath<Shader>(safePath);
+                ShaderSourceAuditResult compiledAudit = MobileShaderCompilerAnalyzer.AuditCompiledShaderAsset(sgShader, safePath);
+                compiledAudit.diagnostics.Add("AUTO-FIX SKIPPED: .shadergraph files are Shader Graph JSON assets and cannot be patched as raw HLSL text; apply precision/keyword changes inside Shader Graph.");
+                var sgReport = new ShaderAutoFixReport
+                {
+                    assetPath = safePath,
+                    modified = false,
+                    scoreBefore = compiledAudit.mobileReadinessScore,
+                    scoreAfter = compiledAudit.mobileReadinessScore,
+                    severityBefore = compiledAudit.severity,
+                    severityAfter = compiledAudit.severity,
+                    patchedSource = string.Empty,
+                    unifiedDiff = string.Empty,
+                    beforeAudit = compiledAudit,
+                    afterAudit = compiledAudit
+                };
+                return MobileShaderGuardMcpBridge.SerializeAutoFixReportJson(sgReport);
+            }
+
+            string source = System.IO.File.ReadAllText(safePath);
             ShaderAutoFixReport fix = MobileShaderGuardMcpBridge.AutoFixShaderSource(source, safePath);
             return MobileShaderGuardMcpBridge.SerializeAutoFixReportJson(fix);
         }

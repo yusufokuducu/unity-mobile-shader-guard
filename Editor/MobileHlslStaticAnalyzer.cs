@@ -105,13 +105,180 @@ namespace YusufOkuducu.MobileShaderGuard.Editor
             RegexOptions.Compiled);
         private static readonly Regex WhitespaceNormalizeRegex = new Regex(@"\s+", RegexOptions.Compiled);
         private static readonly Regex PunctuationSpaceNormalizeRegex = new Regex(@"\s*([;,\[\]])\s*", RegexOptions.Compiled);
+        private static readonly Regex IncludeDirectiveRegex = new Regex(
+            @"^([ \t]*)#include(?:_with_pragmas)?[ \t]+""([^""\r\n]+)""",
+            RegexOptions.Compiled | RegexOptions.Multiline);
+
+        private static readonly HashSet<string> BuiltInUnityIncludeFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "UnityCG.cginc",
+            "AutoLight.cginc",
+            "Lighting.cginc",
+            "HLSLSupport.cginc",
+            "UnityShaderVariables.cginc",
+            "UnityPBSLighting.cginc",
+            "UnityInstancing.cginc",
+            "UnityShadowLibrary.cginc",
+            "UnityUI.cginc",
+            "TerrainEngine.cginc",
+            "UnityStandardCore.cginc",
+            "UnityStandardBRDF.cginc",
+            "UnityStandardUtils.cginc",
+            "UnityStandardInput.cginc",
+            "UnityGlobalIllumination.cginc",
+            "UnityImageBasedLighting.cginc"
+        };
 
         public static ShaderSourceAuditResult AnalyzeShaderFile(string filePath)
         {
             string source = (!string.IsNullOrEmpty(filePath) && File.Exists(filePath))
                 ? File.ReadAllText(filePath)
                 : string.Empty;
+            if (!string.IsNullOrEmpty(source))
+                source = ExpandProjectLocalIncludes(source, filePath);
             return AnalyzeShaderSource(source, filePath ?? "<Unknown>");
+        }
+
+        /// <summary>
+        /// Recursively inlines project-local `#include "..."` / `#include_with_pragmas "..."` files
+        /// (relative to the shader's directory or project root) while skipping Unity engine/URP library
+        /// headers (`Packages/com.unity.*`, `UnityCG.cginc`, etc.) so both static scans and
+        /// `ShaderUtil.GetShaderData` audits inspect author HLSL inside helper `.hlsl`/`.cginc` files
+        /// without pulling in ~600 KB of dead URP library code.
+        /// </summary>
+        public static string ExpandProjectLocalIncludes(string source, string baseFilePath, int maxDepth = 6)
+        {
+            if (string.IsNullOrEmpty(source) || string.IsNullOrEmpty(baseFilePath))
+                return source ?? string.Empty;
+
+            var activeStack = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                string normBase = Path.GetFullPath(baseFilePath);
+                activeStack.Add(normBase);
+            }
+            catch
+            {
+                // Ignore invalid synthetic paths like "<Memory>"
+            }
+
+            int totalCharsBudget = 524288;
+            return ExpandIncludesRecursive(source, baseFilePath, activeStack, Math.Max(0, maxDepth), ref totalCharsBudget);
+        }
+
+        private static string ExpandIncludesRecursive(
+            string source,
+            string currentFilePath,
+            HashSet<string> activeStack,
+            int remainingDepth,
+            ref int totalCharsBudget)
+        {
+            if (remainingDepth <= 0 || string.IsNullOrEmpty(source) || totalCharsBudget <= 0)
+                return source;
+
+            MatchCollection matches = IncludeDirectiveRegex.Matches(source);
+            if (matches.Count == 0)
+                return source;
+
+            string baseDir = string.Empty;
+            try
+            {
+                baseDir = Path.GetDirectoryName(currentFilePath) ?? string.Empty;
+            }
+            catch
+            {
+                baseDir = string.Empty;
+            }
+
+            var sb = new StringBuilder(source.Length + 1024);
+            int lastPos = 0;
+            for (int i = 0; i < matches.Count; i++)
+            {
+                Match m = matches[i];
+                sb.Append(source, lastPos, m.Index - lastPos);
+
+                string incRaw = m.Groups[2].Value.Trim().Replace('\\', '/');
+                string resolvedInclude = ResolveProjectLocalIncludePath(incRaw, baseDir);
+
+                bool expanded = false;
+                if (!string.IsNullOrEmpty(resolvedInclude) && File.Exists(resolvedInclude))
+                {
+                    string canonical = Path.GetFullPath(resolvedInclude);
+                    if (activeStack.Add(canonical))
+                    {
+                        try
+                        {
+                            string incText = File.ReadAllText(canonical);
+                            if (incText.Length <= totalCharsBudget)
+                            {
+                                totalCharsBudget -= incText.Length;
+                                string nested = ExpandIncludesRecursive(incText, canonical, activeStack, remainingDepth - 1, ref totalCharsBudget);
+                                sb.AppendLine();
+                                sb.AppendLine(nested);
+                                expanded = true;
+                            }
+                        }
+                        catch
+                        {
+                            // Keep original include line if unreadable
+                        }
+                        finally
+                        {
+                            activeStack.Remove(canonical);
+                        }
+                    }
+                }
+
+                if (!expanded)
+                    sb.Append(m.Value);
+
+                lastPos = m.Index + m.Length;
+            }
+
+            sb.Append(source, lastPos, source.Length - lastPos);
+            return sb.ToString();
+        }
+
+        private static string ResolveProjectLocalIncludePath(string incRaw, string currentDir)
+        {
+            if (string.IsNullOrWhiteSpace(incRaw))
+                return null;
+
+            if (incRaw.StartsWith("Packages/com.unity.", StringComparison.OrdinalIgnoreCase))
+                return null;
+
+            string fileName = Path.GetFileName(incRaw);
+            if (!string.IsNullOrEmpty(fileName) && BuiltInUnityIncludeFileNames.Contains(fileName))
+                return null;
+
+            // 1. Relative to the including file's directory
+            if (!string.IsNullOrEmpty(currentDir))
+            {
+                try
+                {
+                    string candidate = Path.Combine(currentDir, incRaw);
+                    if (File.Exists(candidate))
+                        return candidate;
+                }
+                catch { }
+            }
+
+            // 2. Project-relative Assets/ or third-party Packages/ path
+            if (incRaw.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase) ||
+                incRaw.StartsWith("Packages/", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    if (File.Exists(incRaw))
+                        return incRaw;
+                    string fromCwd = Path.Combine(Directory.GetCurrentDirectory(), incRaw);
+                    if (File.Exists(fromCwd))
+                        return fromCwd;
+                }
+                catch { }
+            }
+
+            return null;
         }
 
         public static ShaderSourceAuditResult AnalyzeShaderSource(string rawSource, string assetPath = "<Memory>")
